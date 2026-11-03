@@ -47,6 +47,26 @@ class Settings:
     ONE_C_PASSWORD = os.getenv('ONE_C_PASSWORD', '')
     ERP_BASE_URL = os.getenv('ERP_BASE_URL', '')
 
+    # Прокси для Telegram (опционально). Нужен планировщику для быстрой
+    # проверки доступности прокси перед отправкой уведомлений.
+    PROXY_URL = os.getenv('PROXY_URL', '') or ''
+
+    # PROXY_URLS — список прокси-кандидатов через запятую (socks5://... или
+    # http://...). Нужен, когда основной прокси периодически отваливается:
+    # бот на старте выбирает первый РАБОЧИЙ, а не висит на мёртвом.
+    # Порядок задаёт PROXY_URLS; PROXY_URL, если его нет в списке, добавляется
+    # первым.
+    PROXY_URLS = os.getenv('PROXY_URLS', '') or ''
+
+    # Сторож прокси: если прокси не отвечает N проверок подряд — бот сам
+    # перезапускается (os._exit), docker поднимает контейнер заново, и бот
+    # пересоздаёт пул соединений и выбирает живой прокси.
+    PROXY_WATCHDOG_INTERVAL = int(os.getenv('PROXY_WATCHDOG_INTERVAL', '60') or '60')
+    PROXY_WATCHDOG_FAILS = int(os.getenv('PROXY_WATCHDOG_FAILS', '3') or '3')
+    # Первые N секунд после старта рестарт запрещён — иначе при мёртвом прокси
+    # получится цикл перезапусков контейнера.
+    PROXY_WATCHDOG_MIN_UPTIME = int(os.getenv('PROXY_WATCHDOG_MIN_UPTIME', '300') or '300')
+
     # NSI (engineering-assistant) — векторная БД номенклатуры 1С
     # Поиск: GET {NSI_API_URL}/search?article=...&name=...&top_k=10
     # Источник: engineering-assistant/backend/app/routers/nsi.py:345

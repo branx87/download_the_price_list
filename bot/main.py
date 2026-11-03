@@ -42,7 +42,7 @@ from bot.handlers import (
     upload_price_handler,
     text_message_handler,
 )
-from bot.scheduler import register_jobs
+from bot.scheduler import register_jobs, pick_working_proxy, proxy_candidates
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -65,6 +65,19 @@ Bot.initialize = _patched_bot_initialize
 
 # Путь к PID-файлу для защиты от двойного запуска
 _PID_FILE = Path(__file__).parent.parent / 'logs' / 'bot.pid'
+
+
+def _mask_proxy(url: str) -> str:
+    """Прокси без пароля — пароль не должен попадать в логи."""
+    try:
+        from urllib.parse import urlparse
+        parsed = urlparse(url)
+    except Exception:
+        return '***'
+    if not parsed.hostname:
+        return '***'
+    auth = f"{parsed.username}:***@" if parsed.username else ""
+    return f"{parsed.scheme}://{auth}{parsed.hostname}:{parsed.port or 1080}"
 
 
 def _check_and_write_pid() -> None:
@@ -112,34 +125,15 @@ async def main() -> None:
 
     _check_and_write_pid()
     app = None
+    notify_bot = None  # создаётся ниже; нужен в finally — инициализируем заранее
 
     try:
-        proxy_url = os.getenv('PROXY_URL', '') or None
-
-        # Ограничение зависания на уровне TCP.
-        # httpx read_timeout НЕ применяется к SOCKS5-handshake
-        # (httpcore/_async/socks_proxy.py: _init_socks5_connection) — при
-        # недоступном прокси соединение висит до TCP-таймаута ОС (~15-17 мин
-        # на Linux из-за tcp_retries2) и блокирует event loop, т.е. весь бот.
-        # TCP_USER_TIMEOUT ограничивает это ~30с на уровне сокета.
-        socket_options = None
-        try:
-            import socket as _socket
-            if hasattr(_socket, 'TCP_USER_TIMEOUT'):
-                socket_options = [(_socket.IPPROTO_TCP, _socket.TCP_USER_TIMEOUT, 30_000)]
-        except (ImportError, OSError, AttributeError):
-            socket_options = None
-
-        # socket_options поддерживается не во всех версиях PTB — добавляем только если есть.
-        _httpx_kwargs: dict = {}
-        try:
-            import inspect
-            if 'socket_options' in inspect.signature(HTTPXRequest.__init__).parameters:
-                _httpx_kwargs['socket_options'] = socket_options
-                if socket_options:
-                    print("⏱ Включён TCP_USER_TIMEOUT=30с (защита от зависания SOCKS5-handshake)")
-        except (TypeError, ValueError):
-            pass
+        # Прокси для Telegram. Если кандидатов несколько — берём первый РАБОЧИЙ:
+        # залипший SOCKS5 принимает TCP-соединение, но не отвечает на
+        # handshake, и бот на таком прокси виснет намертво (02.11 так и было).
+        # Если не работает ни один кандидат — ждём, не поднимая бота.
+        candidates = proxy_candidates()
+        proxy_url = await pick_working_proxy(candidates)
 
         # Для обычных запросов: быстрый connect, нормальный write
         request = HTTPXRequest(
@@ -149,7 +143,6 @@ async def main() -> None:
             write_timeout=30.0,
             pool_timeout=15.0,
             proxy=proxy_url,
-            **_httpx_kwargs,
         )
         # Для long-polling: read_timeout должен быть > polling timeout Telegram (30с)
         get_updates_request = HTTPXRequest(
@@ -159,11 +152,28 @@ async def main() -> None:
             write_timeout=30.0,
             pool_timeout=15.0,
             proxy=proxy_url,
-            **_httpx_kwargs,
         )
 
         if proxy_url:
-            print(f"🔄 Используется прокси: {proxy_url}")
+            print(f"🔄 Используется прокси: {_mask_proxy(proxy_url)}")
+
+        # Активный прокси — сторож должен проверять именно его.
+        app.bot_data['proxy_url'] = proxy_url
+
+        # Отдельный request для УВЕДОМЛЕНИЙ планировщика.
+        # Пул на 1 соединение намеренно: отменённые по таймауту запросы в httpx
+        # могут не вернуть соединение в пул. Если бы уведомления шли через общий
+        # пул бота (8 соединений), несколько неудачных попыток исчерпали бы его
+        # и сломали бы ВСЕ вызовы Telegram API, а не только уведомления.
+        notify_request = HTTPXRequest(
+            connection_pool_size=1,
+            connect_timeout=10.0,
+            read_timeout=15.0,
+            write_timeout=15.0,
+            pool_timeout=5.0,
+            proxy=proxy_url,
+        )
+        notify_bot = Bot(token=BOT_TOKEN, request=notify_request)
 
         app: Application = (
             ApplicationBuilder()
@@ -208,6 +218,19 @@ async def main() -> None:
         await app.initialize()
         await app.start()
 
+        # Инициализируем отдельный бот для уведомлений. initialize() делает
+        # get_me() — через тот же прокси, поэтому ограничиваем время ожидания,
+        # чтобы битый прокси не повесил старт бота.
+        try:
+            await asyncio.wait_for(notify_bot.initialize(), timeout=30.0)
+            app.bot_data['notify_bot'] = notify_bot
+            logger.info("Бот уведомлений инициализирован")
+        except Exception as e:
+            logger.warning(
+                "Не удалось инициализировать отдельный бот уведомлений (%s) — "
+                "уведомления пойдут через основной бот", e,
+            )
+
         bot_info = await app.bot.get_me()
         logger.info("Telegram бот запущен! username=%s", bot_info.username)
         print("\n" + "=" * 60)
@@ -241,6 +264,11 @@ async def main() -> None:
                 await app.shutdown()
             except Exception as e:
                 logger.error("Ошибка при остановке: %s", e)
+        try:
+            if notify_bot is not None:
+                await notify_bot.shutdown()
+        except Exception as e:
+            logger.debug(f"Ошибка при остановке бота уведомлений: {e}")
         logger.info("Бот остановлен.")
 
 

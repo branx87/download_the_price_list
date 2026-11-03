@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import os
-from datetime import time
+import time
 from zoneinfo import ZoneInfo
 
 from telegram.ext import Application
@@ -92,23 +92,202 @@ def _is_erp_transport_error(exc: Exception) -> bool:
     ))
 
 
+async def _probe_proxy(proxy_url: str, timeout: float = 5.0) -> tuple[bool, str]:
+    """Проверяет доступность прокси ДО отправки уведомления.
+
+    Для SOCKS5 делает полноценный handshake-тест (клиентское приветствие
+    → ожидание 2 байт от сервера). Это ровно тот шаг, на котором httpx/highcore
+    зависает: httpcore/_async/socks_proxy.py::_init_socks5_connection вызывает
+    stream.read() БЕЗ таймаута, поэтому при недоступном прокси соединение
+    висит до TCP-таймаута ОС (~15-17 мин).
+
+    Проба не использует пул httpx — поэтому мёртвый прокси не оставляет
+    «занятых» соединений и не исчерпывает connection pool.
+
+    Возвращает (ok, описание).
+    """
+    if not proxy_url:
+        return True, 'прямое соединение (прокси не задан)'
+
+    from urllib.parse import urlparse
+    parsed = urlparse(proxy_url)
+    scheme = (parsed.scheme or '').lower()
+    host = parsed.hostname
+    port = parsed.port or (1080 if scheme.startswith('socks') else 8080)
+    if not host:
+        return True, f'не удалось разобрать PROXY_URL ({proxy_url}), проверка пропущена'
+
+    writer = None
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=timeout
+        )
+    except asyncio.TimeoutError:
+        return False, (
+            f'прокси {host}:{port}: TCP-соединение не устанавливается за {timeout:.0f}с'
+        )
+    except Exception as e:
+        return False, f'прокси {host}:{port}: {type(e).__name__}: {e}'
+
+    try:
+        if scheme.startswith('socks'):
+            # SOCKS5 client greeting: ver=5, nmethods=1, method=no-auth
+            writer.write(b'\x05\x01\x00')
+            await asyncio.wait_for(writer.drain(), timeout=timeout)
+            greeting = await asyncio.wait_for(reader.read(2), timeout=timeout)
+            if len(greeting) < 2 or greeting[0] != 0x05:
+                return False, (
+                    f'прокси {host}:{port} ответил некорректно на SOCKS5-handshake: {greeting!r}'
+                )
+            return True, f'SOCKS5-прокси {host}:{port} отвечает (метод авторизации: {greeting[1]})'
+        # HTTP-прокси: достаточно TCP-коннекта
+        return True, f'прокси {host}:{port} доступен (TCP-коннект установлен)'
+    except asyncio.TimeoutError:
+        return False, (
+            f'прокси {host}:{port} принял TCP, но не ответил на handshake за {timeout:.0f}с '
+            f'— вероятно, SOCKS5-сервис завис'
+        )
+    except Exception as e:
+        return False, f'прокси {host}:{port}: ошибка проверки {type(e).__name__}: {e}'
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+
+def proxy_candidates() -> list[str]:
+    """Список прокси-кандидатов: PROXY_URLS (через запятую) + PROXY_URL.
+
+    Один прокси — единая точка отказа: 02.11 он «залип» (принимал TCP, но не
+    отвечал на SOCKS5-handshake), и оба бота на этом хосте замолчали.
+    """
+    candidates = [u.strip() for u in (settings.PROXY_URLS or '').split(',') if u.strip()]
+    primary = (settings.PROXY_URL or '').strip()
+    if primary and primary not in candidates:
+        candidates.insert(0, primary)
+    return candidates
+
+
+async def pick_working_proxy(candidates: list[str], interval: float = 60.0) -> str | None:
+    """Выбирает первый РАБОЧИЙ прокси; если ни один не работает — ждёт.
+
+    Проверка настоящая (SOCKS5-handshake), а не «порт открыт»: прокси может
+    принимать TCP-соединение и при этом не доводить туннель до Telegram.
+    """
+    if not candidates:
+        return None
+
+    while True:
+        for url in candidates:
+            ok, desc = await _probe_proxy(url)
+            if ok:
+                logger.info("[SCHEDULER] Прокси выбран: %s", desc)
+                return url
+            logger.warning("[SCHEDULER] %s", desc)
+        logger.error(
+            "[SCHEDULER] Ни один прокси-кандидат не работает — жду %.0fс и пробую снова",
+            interval,
+        )
+        await asyncio.sleep(interval)
+
+
+_PROXY_WATCHDOG_FAILS = 0
+_PROXY_START_TIME = time.monotonic()
+
+
+async def _job_proxy_watchdog(context) -> None:
+    """Сторож прокси: мёртвый прокси → перезапуск бота.
+
+    Зависший запрос к Telegram держит слот пула соединений: процесс жив,
+    но бот молчит, и docker его не перезапускает. Сторож ловит это по
+    результату пробы и перезапускает контейнер — при старте бот заново
+    создаёт пул соединений и выбирает рабочий прокси.
+    """
+    global _PROXY_WATCHDOG_FAILS
+
+    bot_data = getattr(context.application, 'bot_data', None) or {}
+    proxy_url = bot_data.get('proxy_url') or settings.PROXY_URL
+    if not proxy_url:
+        return
+
+    ok, desc = await _probe_proxy(proxy_url)
+    if ok:
+        if _PROXY_WATCHDOG_FAILS:
+            logger.info("[SCHEDULER] Прокси ожил: %s", desc)
+        _PROXY_WATCHDOG_FAILS = 0
+        return
+
+    _PROXY_WATCHDOG_FAILS += 1
+    fails = _PROXY_WATCHDOG_FAILS
+    logger.warning(
+        "[SCHEDULER] Прокси не отвечает (%d/%d): %s",
+        fails, settings.PROXY_WATCHDOG_FAILS, desc,
+    )
+    if fails < settings.PROXY_WATCHDOG_FAILS:
+        return
+
+    uptime = time.monotonic() - _PROXY_START_TIME
+    if uptime < settings.PROXY_WATCHDOG_MIN_UPTIME:
+        logger.error(
+            "[SCHEDULER] Прокси мёртв, но бот работает всего %.0fс — не перезапускаюсь "
+            "(иначе получится цикл перезапусков контейнера)", uptime,
+        )
+        _PROXY_WATCHDOG_FAILS = 0
+        return
+
+    logger.critical(
+        "[SCHEDULER] Прокси не отвечает %d раз подряд — перезапускаю бота, "
+        "docker поднимет контейнер заново", fails,
+    )
+    os._exit(1)
+
+
+def _get_notify_bot(context):
+    """Бот для уведомлений планировщика.
+
+    Используем ОТДЕЛЬНЫЙ экземпляр с собственным HTTPXRequest (пул на 1
+    соединение). Причина: отменённые по таймауту запросы в httpx могут
+    не вернуть соединение в пул. Если уведомления шли бы через общий пул
+    бота (8 соединений), несколько неудачных попыток исчерпали бы его и
+    сломали бы ВСЕ вызовы Telegram API, а не только уведомления.
+    """
+    try:
+        notify_bot = context.bot_data.get('notify_bot')
+        if notify_bot is not None:
+            return notify_bot
+    except Exception:
+        pass
+    return context.bot
+
+
 async def _send_telegram_safe(
     bot,
     chat_id,
     text: str,
     attempts: int = _NOTIFY_MAX_ATTEMPTS,
     hard_timeout: float = _NOTIFY_HARD_TIMEOUT,
+    probe: bool = True,
 ) -> bool:
     """Отправляет сообщение в Telegram с ретраями на транспортных ошибках.
 
-    Каждая попытка ограничена `hard_timeout` через asyncio.wait_for — это
-    спасает от зависания на SOCKS5-handshake, где httpx read_timeout не работает
-    и соединение висит до TCP-таймаута ОС (наблюдалось ~17 минут).
+    Порядок действий:
+      1. Проба прокси (если задан PROXY_URL) — если прокси не отвечает,
+         сразу выходим: не тратим время на httpx и не засоряем пул.
+      2. Отправка под жёстким дедлайном asyncio.wait_for — ограничивает
+         зависание на SOCKS5-handshake, где httpx read_timeout не работает.
+      3. Ретраи с backoff только на транспортных ошибках.
 
     Возвращает True, если сообщение доставлено, False — если все попытки исчерпаны.
-    Транспортные ошибки (ReadError/ConnectError/Timeout) повторяем с backoff;
-    остальные (например, TelegramError 400) — нет, они не пройдут.
     """
+    if probe:
+        proxy_ok, proxy_desc = await _probe_proxy(settings.PROXY_URL)
+        if not proxy_ok:
+            logger.error("[SCHEDULER] Прокси недоступен, уведомление не отправлено: %s", proxy_desc)
+            return False
+        logger.debug("[SCHEDULER] Прокси доступен: %s", proxy_desc)
+
     last_exc: Exception | None = None
     for attempt in range(1, attempts + 1):
         try:
@@ -155,6 +334,24 @@ def register_jobs(app: Application) -> None:
         return
 
     chat_id = settings.NOTIFY_CHAT_ID
+
+    # --- Сторож прокси ---
+    # Регистрируется всегда (даже без чата для уведомлений): он защищает не
+    # только уведомления, но и весь бот — при залипшем прокси запросы к
+    # Telegram висят и держат слоты пула, бот перестаёт отвечать, а процесс
+    # жив и docker его не перезапускает.
+    if proxy_candidates():
+        jq.run_repeating(
+            _job_proxy_watchdog,
+            interval=settings.PROXY_WATCHDOG_INTERVAL,
+            first=settings.PROXY_WATCHDOG_INTERVAL,
+            name='proxy_watchdog',
+        )
+        logger.info(
+            "[SCHEDULER] Сторож прокси включён: проверка раз в %dс, рестарт после %d неудач",
+            settings.PROXY_WATCHDOG_INTERVAL, settings.PROXY_WATCHDOG_FAILS,
+        )
+
     if not chat_id:
         logger.warning("NOTIFY_CHAT_ID не задан — автоматические задачи не будут отправлять уведомления")
         return
@@ -267,26 +464,31 @@ async def _job_erp_sync(context) -> None:
                 f"Проверьте ERP_BASE_URL и доступность сервиса."
             )
         await _send_telegram_safe(
-            context.bot, chat_id,
+            _get_notify_bot(context), chat_id,
             f"❌ <b>Ошибка ERP-синхронизации</b>\n\n"
             f"<b>{err_type}</b>\n{detail}",
         )
         return
 
     # ── Фаза 2: доставка отчёта ────────────────────────────────────────────
-    delivered = await _send_telegram_safe(context.bot, chat_id, report)
+    notify_bot = _get_notify_bot(context)
+    delivered = await _send_telegram_safe(notify_bot, chat_id, report)
     if delivered:
         logger.info("[SCHEDULER] Отчёт отправлен: added=%s, linked=%s", result.added, result.updated)
     else:
         # Отчёт не доехал, но данные в БД обновились — сообщаем об этом отдельно
         # и обязательно логируем содержимое, чтобы ничего не потерялось.
         logger.error("[SCHEDULER] Отчёт НЕ доставлен. Содержимое:\n%s", report)
+        proxy_ok, proxy_desc = await _probe_proxy(settings.PROXY_URL)
+        reason = proxy_desc if not proxy_ok else "обрыв связи с Telegram API"
         await _send_telegram_safe(
-            context.bot, chat_id,
+            notify_bot, chat_id,
             "⚠️ <b>ERP-синхронизация выполнена, но отчёт не доставлен</b>\n\n"
-            "Обрыв связи с Telegram API (httpx). Данные в БД обновлены.\n"
+            f"Причина: {reason}\n"
+            "Данные в БД обновлены.\n"
             f"Добавлено: {result.added}, привязано: {result.updated}.\n"
             "Подробности — в logs/sync.log",
+            probe=False,  # прокси уже проверен, второй раз не тратим время
         )
 
 
@@ -296,7 +498,7 @@ async def _job_sync_all(context) -> None:
     logger.info("[SCHEDULER] Запуск еженедельной синхронизации прайсов...")
 
     await _send_telegram_safe(
-        context.bot, chat_id,
+        _get_notify_bot(context), chat_id,
         "🔄 Запуск еженедельной синхронизации прайсов...",
     )
 
@@ -363,7 +565,7 @@ async def _job_sync_all(context) -> None:
     if len(report) > 4000:
         report = report[:3900] + "\n\n... (обрезано)"
 
-    delivered = await _send_telegram_safe(context.bot, chat_id, report)
+    delivered = await _send_telegram_safe(_get_notify_bot(context), chat_id, report)
     if delivered:
         logger.info("[SCHEDULER] Еженедельная синхронизация завершена")
     else:
