@@ -92,14 +92,71 @@ def _is_erp_transport_error(exc: Exception) -> bool:
     ))
 
 
-async def _probe_proxy(proxy_url: str, timeout: float = 5.0) -> tuple[bool, str]:
-    """Проверяет доступность прокси ДО отправки уведомления.
+async def _recv_exact(reader, n: int, buf: bytearray, timeout: float) -> bytes:
+    """Читает ровно n байт из сокета. Остаток кладёт в buf.
 
-    Для SOCKS5 делает полноценный handshake-тест (клиентское приветствие
-    → ожидание 2 байт от сервера). Это ровно тот шаг, на котором httpx/highcore
-    зависает: httpcore/_async/socks_proxy.py::_init_socks5_connection вызывает
-    stream.read() БЕЗ таймаута, поэтому при недоступном прокси соединение
-    висит до TCP-таймаута ОС (~15-17 мин).
+    Нужно потому, что прокси может прислать несколько ответов одним
+    сегментом (например, method-selection и auth-reply вместе) — читать
+    «как придёт» нельзя, иначе распарсим мусор.
+    """
+    while len(buf) < n:
+        chunk = await asyncio.wait_for(reader.read(n - len(buf)), timeout=timeout)
+        if not chunk:
+            raise ConnectionError(
+                f'прокси закрыл соединение, не дослал {n - len(buf)} байт'
+            )
+        buf.extend(chunk)
+    out = bytes(buf[:n])
+    del buf[:n]
+    return out
+
+
+async def _socks5_connect_test(host, port, reader, writer, buf: bytearray,
+                               timeout: float, target: str = 'api.telegram.org',
+                               target_port: int = 443) -> tuple[bool, str]:
+    """SOCKS5 CONNECT к цели — проверяет, что туннель реально живой.
+
+    Проверка авторизации недостаточна: прокси может принять логин/пароль,
+    но не пускать трафик. CONNECT отвечает только если прокси реально
+    довёл соединение до адресата.
+    """
+    name = target.encode('ascii')
+    writer.write(
+        b'\x05\x01\x00\x03' + bytes([len(name)]) + name + target_port.to_bytes(2, 'big')
+    )
+    await asyncio.wait_for(writer.drain(), timeout=timeout)
+    head = await _recv_exact(reader, 4, buf, timeout)
+    if head[0] != 0x05:
+        return False, f'туннель: неверный ver={head[0]} в ответе CONNECT (ожидался 5)'
+    rep = head[1]
+    if rep != 0x00:
+        return False, f'туннель: CONNECT отклонён (код {rep})'
+    atyp = head[3]
+    if atyp == 0x01:      # IPv4
+        await _recv_exact(reader, 4 + 2, buf, timeout)
+    elif atyp == 0x03:    # домен
+        ln = (await _recv_exact(reader, 1, buf, timeout))[0]
+        await _recv_exact(reader, ln + 2, buf, timeout)
+    elif atyp == 0x04:    # IPv6
+        await _recv_exact(reader, 16 + 2, buf, timeout)
+    return True, f'CONNECT {target}:{target_port} — ок'
+
+
+async def _probe_proxy(proxy_url: str, timeout: float = 5.0) -> tuple[bool, str]:
+    """Проверяет, что прокси РЕАЛЬНО рабочий: полный SOCKS5-handshake с
+    авторизацией + CONNECT-тест туннеля.
+
+    Почему именно так (важно!):
+    Раньше проба предлагала серверу ТОЛЬКО метод «без авторизации»
+    (`\\x05\\x01\\x00`). Прокси отвечал `\\x05\\x02` («давай логин/пароль»),
+    и проба радостно возвращала True — хотя httpx/socksio потом падал на
+    обмене логин/пароль с «Malformed reply». Итог: failover выбирал
+    сломанный прокси, а watchdog не срабатывал.
+
+    Теперь проверяем ровно тот путь, который пройдёт httpx:
+      1. Приветствие с методами no-auth + user/pass
+      2. Авторизация (если сервер её требует)
+      3. CONNECT к api.telegram.org — туннель живой?
 
     Проба не использует пул httpx — поэтому мёртвый прокси не оставляет
     «занятых» соединений и не исчерпывает connection pool.
@@ -117,6 +174,9 @@ async def _probe_proxy(proxy_url: str, timeout: float = 5.0) -> tuple[bool, str]
     if not host:
         return True, f'не удалось разобрать PROXY_URL ({proxy_url}), проверка пропущена'
 
+    username = parsed.username or ''
+    password = parsed.password or ''
+
     writer = None
     try:
         reader, writer = await asyncio.wait_for(
@@ -129,24 +189,82 @@ async def _probe_proxy(proxy_url: str, timeout: float = 5.0) -> tuple[bool, str]
     except Exception as e:
         return False, f'прокси {host}:{port}: {type(e).__name__}: {e}'
 
+    buf = bytearray()
     try:
-        if scheme.startswith('socks'):
-            # SOCKS5 client greeting: ver=5, nmethods=1, method=no-auth
-            writer.write(b'\x05\x01\x00')
-            await asyncio.wait_for(writer.drain(), timeout=timeout)
-            greeting = await asyncio.wait_for(reader.read(2), timeout=timeout)
-            if len(greeting) < 2 or greeting[0] != 0x05:
+        if not scheme.startswith('socks'):
+            # HTTP-прокси: достаточно TCP-коннекта
+            return True, f'прокси {host}:{port} доступен (TCP-коннект установлен)'
+
+        # 1. Приветствие: предлагаем no-auth И user/pass
+        writer.write(b'\x05\x02\x00\x02')
+        await asyncio.wait_for(writer.drain(), timeout=timeout)
+        reply = await _recv_exact(reader, 2, buf, timeout)
+
+        if reply[0] != 0x05:
+            return False, (
+                f'прокси {host}:{port}: в ответе на приветствие ver={reply[0]} '
+                f'(ожидался 5), байты {reply.hex()}'
+            )
+        method = reply[1]
+
+        if method == 0xFF:
+            return False, (
+                f'прокси {host}:{port}: не поддерживает ни no-auth, ни логин/пароль'
+            )
+
+        if method == 0x00:
+            auth_desc = 'без авторизации'
+
+        elif method == 0x02:
+            if not username:
                 return False, (
-                    f'прокси {host}:{port} ответил некорректно на SOCKS5-handshake: {greeting!r}'
+                    f'прокси {host}:{port}: требует логин/пароль, '
+                    f'а в PROXY_URL нет credentials'
                 )
-            return True, f'SOCKS5-прокси {host}:{port} отвечает (метод авторизации: {greeting[1]})'
-        # HTTP-прокси: достаточно TCP-коннекта
-        return True, f'прокси {host}:{port} доступен (TCP-коннект установлен)'
+            u = username.encode('utf-8')
+            p = password.encode('utf-8')
+            # RFC 1929: VER=1, ULEN, UNAME, PLEN, PASSWD
+            writer.write(bytes([0x01, len(u)]) + u + bytes([len(p)]) + p)
+            await asyncio.wait_for(writer.drain(), timeout=timeout)
+            auth = await _recv_exact(reader, 2, buf, timeout)
+
+            # socksio требует ровно ver==0x01, иначе «Malformed reply»
+            if auth[0] != 0x01:
+                return False, (
+                    f'прокси {host}:{port}: НЕВЕРНЫЙ ответ на авторизацию: {auth.hex()} '
+                    f'(ver={auth[0]}, ожидался 1) — socksio выдаст «Malformed reply», '
+                    f'бот не поднимется'
+                )
+            if auth[1] != 0x00:
+                return False, (
+                    f'прокси {host}:{port}: авторизация отклонена (статус {auth[1]}) — '
+                    f'проверьте логин/пароль'
+                )
+            auth_desc = 'логин/пароль принят'
+
+        else:
+            return False, (
+                f'прокси {host}:{port}: неподдерживаемый метод авторизации {method}'
+            )
+
+        # 3. CONNECT — туннель должен реально работать
+        tunnel_ok, tunnel_desc = await _socks5_connect_test(
+            host, port, reader, writer, buf, timeout
+        )
+        if not tunnel_ok:
+            return False, f'прокси {host}:{port}: {tunnel_desc}'
+
+        return True, (
+            f'SOCKS5-прокси {host}:{port} работает ({auth_desc}, {tunnel_desc})'
+        )
+
     except asyncio.TimeoutError:
         return False, (
-            f'прокси {host}:{port} принял TCP, но не ответил на handshake за {timeout:.0f}с '
+            f'прокси {host}:{port}: принял TCP, но не ответил за {timeout:.0f}с '
             f'— вероятно, SOCKS5-сервис завис'
         )
+    except ConnectionError as e:
+        return False, f'прокси {host}:{port}: {e}'
     except Exception as e:
         return False, f'прокси {host}:{port}: ошибка проверки {type(e).__name__}: {e}'
     finally:

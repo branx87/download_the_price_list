@@ -215,7 +215,31 @@ async def main() -> None:
 
         print("\nПодключаемся к Telegram...")
 
-        await app.initialize()
+        # Инициализация с ретраями. Bot.initialize() → get_me() идёт через
+        # прокси, и любой сбой сети здесь раньше убивал процесс: контейнер
+        # выходил с кодом 0, docker его поднимал снова — получался цикл
+        # перезапусков раз в секунду (наблюдалось 30.11.2026).
+        # Теперь ждём и пробуем снова: процесс жив, логи не засоряются.
+        init_attempts = 0
+        while True:
+            init_attempts += 1
+            try:
+                await app.initialize()
+                break
+            except Exception as e:
+                wait = min(60, 5 * init_attempts)
+                logger.error(
+                    "Не удалось подключиться к Telegram (попытка %d): %s: %s — повтор через %dс",
+                    init_attempts, type(e).__name__, e, wait,
+                )
+                # Сбрасываем флаг _initialized, иначе PTB 22.x считает бота
+                # инициализированным и больше не вызывает get_me().
+                try:
+                    app.bot._initialized = False
+                    app.bot._bot_user = None
+                except Exception:
+                    pass
+                await asyncio.sleep(wait)
         await app.start()
 
         # Инициализируем отдельный бот для уведомлений. initialize() делает
@@ -231,11 +255,16 @@ async def main() -> None:
                 "уведомления пойдут через основной бот", e,
             )
 
-        bot_info = await app.bot.get_me()
-        logger.info("Telegram бот запущен! username=%s", bot_info.username)
-        print("\n" + "=" * 60)
-        print(f"🤖 TELEGRAM БОТ ЗАПУЩЕН (@{bot_info.username})")
-        print("=" * 60)
+        try:
+            bot_info = await app.bot.get_me()
+            logger.info("Telegram бот запущен! username=%s", bot_info.username)
+            print("\n" + "=" * 60)
+            print(f"🤖 TELEGRAM БОТ ЗАПУЩЕН (@{bot_info.username})")
+            print("=" * 60)
+        except Exception as e:
+            # Не роняем бота только из-за косметического get_me() —
+            # initialize() уже прошёл, значит бот рабочий.
+            logger.warning("Не удалось получить профиль бота: %s: %s", type(e).__name__, e)
         print("\n📱 Открой своего бота в Telegram и отправь /start")
         print("\n⌨️ Нажми Ctrl+C для остановки\n")
 
