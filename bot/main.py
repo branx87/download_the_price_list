@@ -157,9 +157,6 @@ async def main() -> None:
         if proxy_url:
             print(f"🔄 Используется прокси: {_mask_proxy(proxy_url)}")
 
-        # Активный прокси — сторож должен проверять именно его.
-        app.bot_data['proxy_url'] = proxy_url
-
         # Отдельный request для УВЕДОМЛЕНИЙ планировщика.
         # Пул на 1 соединение намеренно: отменённые по таймауту запросы в httpx
         # могут не вернуть соединение в пул. Если бы уведомления шли через общий
@@ -182,6 +179,12 @@ async def main() -> None:
             .get_updates_request(get_updates_request)
             .build()
         )
+
+        # Активный прокси — сторож должен проверять именно его.
+        # ВАЖНО: app.bot_data доступен только после создания Application,
+        # поэтому строка обязана стоять здесь, а не выше (иначе app ещё None).
+        # Значение нужно до register_jobs(app): сторож читает его оттуда.
+        app.bot_data['proxy_url'] = proxy_url
 
         # Регистрируем обработчики команд
         app.add_handler(CommandHandler("start", start_command))
