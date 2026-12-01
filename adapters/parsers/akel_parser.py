@@ -61,6 +61,18 @@ class AkelParser(IParser):
     - Дубликаты артикулов дедуплицируются (берётся первый встреченный).
     """
 
+    def __init__(self, config: Optional[Dict] = None, normalizer=None):
+        """Сигнатура под контракт VendorRegistry.create_parser().
+
+        Реестр создаёт кастомные парсеры как `parser_class(parser_config,
+        normalizer)`. AKEL работает на захардкоженных ключевых словах колонок
+        и не нуждается ни в конфиге, ни в нормализаторе — но параметры принять
+        обязан, иначе реестр роняет парсер с «AkelParser() takes no arguments».
+        Артикулы сохраняются ровно как в файле (без нормализации).
+        """
+        self.config = config or {}
+        self.normalizer = normalizer
+
     def parse(self, file_path: Path, vendor: str) -> List[PriceItem]:
         logger.info("[FIX] AkelParser.parse: vendor=%s file=%s", vendor, file_path)
 
@@ -145,23 +157,31 @@ class AkelParser(IParser):
         return items, True
 
     def _map_columns(self, headers: List[str]) -> Dict[str, Optional[int]]:
-        """Маппинг колонок с приоритетом: основные имена → альтернативы."""
+        """Маппинг колонок с приоритетом: основные имена → альтернативы.
+
+        Важно: индекс 0 — валидный результат, поэтому варианты выбираются
+        через явную проверку `is not None`, а не через `or` (иначе колонка
+        под индексом 0 молча терялась бы).
+        """
+        def pick(*alternatives: List[str]) -> Optional[int]:
+            for keywords in alternatives:
+                idx = _find_column(headers, keywords)
+                if idx is not None:
+                    return idx
+            return None
+
         return {
             # Артикул: ищем "артикул"
-            'article': _find_column(headers, ['артикул']),
+            'article': pick(['артикул']),
 
             # Описание: "полное описание" → "описание" → "наименование"
-            'description': _find_column(headers, ['полное описание'])
-                           or _find_column(headers, ['описание'])
-                           or _find_column(headers, ['наименование']),
+            'description': pick(['полное описание'], ['описание'], ['наименование']),
 
             # Статус: "складской статус" → "статус"
-            'storage': _find_column(headers, ['складской статус'])
-                       or _find_column(headers, ['статус']),
+            'storage': pick(['складской статус'], ['статус']),
 
             # Цена: "тариф" → "без ндс"
-            'price': _find_column(headers, ['тариф'])
-                     or _find_column(headers, ['без ндс']),
+            'price': pick(['тариф'], ['без ндс']),
         }
 
     def _parse_row(self, row, col_map: Dict[str, Optional[int]], vendor: str, sheet_name: str, seen_articles: set) -> Optional[PriceItem]:

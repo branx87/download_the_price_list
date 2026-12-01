@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Dict, Any, Optional
 from dataclasses import dataclass, field
+import inspect
 
 from adapters.downloaders.simple_http import SimpleHttpDownloader
 from adapters.downloaders.auth_http import AuthHttpDownloader
@@ -234,12 +235,70 @@ class VendorRegistry:
         Без этого parser_config из реестра теряется и парсер работает
         с дефолтными настройками (например, vendor_from_column=False вместо
         ожидаемого True для GENERIC — vendor всегда «GENERIC» в БД).
+
+        Сигнатуры конструкторов у кастомных парсеров разные, поэтому набор
+        аргументов подбирается по сигнатуре (см. _instantiate_parser):
+        раньше реестр всегда звал `cls(config, normalizer)` — парсер без
+        параметризованного конструктора падал с «AkelParser() takes no arguments».
         """
         config = self._vendors.get(vendor)
         if not config:
             raise ValueError(f"Неизвестный вендор: {vendor}")
 
         if config.parser_class is not None:
-            return config.parser_class(config.parser_config, self.normalizer)
+            return self._instantiate_parser(config.parser_class, config.parser_config)
 
         return ExcelParser(config.parser_config, self.normalizer)
+
+    def _instantiate_parser(self, cls, parser_config):
+        """Создать экземпляр кастомного парсера, подстроив вызов под его сигнатуру.
+
+        Поддерживаются варианты:
+        - `__init__` отсутствует (наследуется object.__init__) → вызов без аргументов;
+        - `__init__(self, config)` → передаём parser_config;
+        - `__init__(self, config, normalizer)` → передаём оба;
+        - `__init__(self, *args, ...)` → передаём оба.
+
+        При несовпадении ожиданий делается каскадная попытка с меньшим
+        числом аргументов, чтобы реестр не ронял вендора из-за чужой сигнатуры.
+        """
+        init = getattr(cls, '__init__', None)
+        if init is None or init is object.__init__:
+            return cls()
+
+        try:
+            params = list(inspect.signature(init).parameters.values())
+        except (TypeError, ValueError):
+            params = []
+
+        positional = [
+            p for p in params
+            if p.name != 'self'
+            and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL)
+        ]
+        has_varargs = any(p.kind is p.VAR_POSITIONAL for p in positional)
+        named = [p for p in positional if p.kind is not p.VAR_POSITIONAL]
+
+        # Собираем кандидаты: от максимально полного к минимальному.
+        attempts = []
+        if has_varargs or len(named) >= 2:
+            attempts.append((parser_config, self.normalizer))
+        if len(named) >= 1:
+            # Если единственный параметр похож на нормализатор — отдаём его.
+            if 'normalizer' in named[0].name.lower():
+                attempts.append((self.normalizer,))
+            else:
+                attempts.append((parser_config,))
+        attempts.append(())
+
+        last_exc = None
+        for args in attempts:
+            try:
+                return cls(*args)
+            except TypeError as e:
+                msg = str(e)
+                if 'takes no arguments' in msg or 'positional argument' in msg:
+                    last_exc = e
+                    continue
+                raise
+        raise last_exc
