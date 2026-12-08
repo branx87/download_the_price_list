@@ -48,6 +48,20 @@ def _same_vendor(a: str, b: str, synonyms_map: dict = None) -> bool:
     return bool(canon_a & canon_b)
 
 
+def _date_key(value: str):
+    """Сортируемый ключ даты 1С в формате 'dd.MM.yyyy HH:mm:ss'."""
+    text = (value or '').strip()
+    if not text:
+        return (0, 0, 0, 0, 0, 0)
+    for fmt in ('%d.%m.%Y %H:%M:%S', '%d.%m.%Y'):
+        try:
+            dt = datetime.strptime(text, fmt)
+            return (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+        except ValueError:
+            continue
+    return (0, 0, 0, 0, 0, 0)
+
+
 class ErpSyncService:
     """Сервис синхронизации номенклатуры из 1C-ERP"""
 
@@ -587,9 +601,9 @@ class ErpSyncService:
           2. артикул 1С без маркера «## не использовать»;
           3. артикул 1С как есть.
 
-        Кандидат подходит, если его производитель совпадает с вендором строки
-        (с учётом синонимов ИЭК/IEK) — иначе это чужая позиция с тем же
-        артикулом.
+        Если по артикулу нашлось несколько позиций, «правильную» выбирает
+        _pick_best: по вендору, затем по наличию мусорных маркеров в
+        наименовании и артикуле, затем по признаку «Проверен» и по дате изменения.
         """
         if self.qdrant is None:
             return ''
@@ -612,15 +626,55 @@ class ErpSyncService:
             candidates = [e for e in entries if e['code'] not in garbage_codes]
             if not candidates:
                 continue
-            for entry in candidates:
-                if _same_vendor(entry['manufacturer'], vendor, synonyms_map):
-                    return entry['code']
-            # Вендор из индекса не совпал — берём кандидата только если
-            # вендор из 1С совпадает с вендором строки прайса.
-            if mfr_1c and _same_vendor(mfr_1c, vendor, synonyms_map):
-                return candidates[0]['code']
+            best = self._pick_best(candidates, vendor, synonyms_map, mfr_1c)
+            if best:
+                return best['code']
 
         return ''
+
+    @staticmethod
+    def _pick_best(entries: list, vendor: str, synonyms_map: dict, manufacturer_1c: str):
+        """Выбирает «правильную» позицию из найденных по артикулу.
+
+        Приоритеты:
+          1. вендор позиции совпадает с вендором строки прайса (или с вендором
+             из 1С) — с учётом синонимов ИЭК/IEK;
+          2. в наименовании и артикуле нет мусорных маркеров (##, ДУБЛЬ,
+             не использовать);
+          3. позиция проверена в 1С («Проверен» = Да) — рабочие элементы обычно
+             проверены, помеченные — нет;
+          4. более свежая дата изменения.
+        """
+        pool = []
+        for entry in entries:
+            same_vendor = _same_vendor(entry.get('manufacturer', ''), vendor, synonyms_map)
+            same_vendor_1c = (
+                manufacturer_1c
+                and _same_vendor(entry.get('manufacturer', ''), manufacturer_1c, synonyms_map)
+            )
+            if not (same_vendor or same_vendor_1c):
+                continue
+            name = (entry.get('name') or '').lower()
+            article = (entry.get('article') or '').lower()
+            is_junk = (
+                '##' in name or 'дубль' in name or 'не использовать' in name
+                or '##' in article or 'дубль' in article
+                or 'не использовать' in article
+            )
+            checked = 1 if entry.get('checked') else 0
+            pool.append((is_junk, -checked, _date_key(entry.get('date_modified', '')), entry))
+
+        if not pool:
+            return None
+        # Сначала по дате (новые сверху), потом по приоритетам — сортировка
+        # стабильная, поэтому итоговый порядок учитывает оба критерия.
+        pool.sort(key=lambda x: x[2], reverse=True)
+        pool.sort(key=lambda x: (x[0], x[1]))
+        if pool[0][0]:
+            # Все найденные позиции помечены как мусор (## / ДУБЛЬ / не
+            # использовать) — живого элемента нет, перепривязывать не на что.
+            return None
+        return pool[0][3]
 
     def _marks_file(self) -> Path:
         return Path(settings.ERP_TOMBSTONE_FILE)

@@ -27,6 +27,21 @@ DEFAULT_URL = 'http://192.168.10.19:6333'
 FALLBACK_URL = 'http://host.docker.internal:6333'
 
 
+def _as_bool(value) -> bool:
+    """Признак «Проверен» из payload: 1С кладёт bool, но в индексе могут
+    остаться и строки («Да»/«Нет») — приводим к одному виду, иначе
+    bool('Нет') даст True и приоритет «проверен» сработает неверно.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    text = str(value or '').strip().lower()
+    if not text:
+        return False
+    return text in ('да', 'true', '1', 'y', 'yes', 'истина')
+
+
 class QdrantNomenclature:
     """Доступ к коллекции номенклатуры в Qdrant по REST."""
 
@@ -101,6 +116,9 @@ class QdrantNomenclature:
                     'code': code,
                     'manufacturer': (payload.get('manufacturer') or '').strip(),
                     'article': (payload.get('article') or '').strip(),
+                    'name': (payload.get('name') or '').strip(),
+                    'checked': _as_bool(payload.get('checked')),
+                    'date_modified': (payload.get('date_modified') or '').strip(),
                 })
             return out
 
