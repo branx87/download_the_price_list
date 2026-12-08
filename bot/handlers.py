@@ -559,8 +559,8 @@ async def _run_erp_sync(chat_id: int, message_id: int, context: ContextTypes.DEF
         logger.info(
             f"[ERP] Синхронизация завершена: received={result.total_received}, "
             f"added={result.added}, linked={result.updated}, skipped={result.skipped_existing}, "
-            f"duplicates={result.skipped_duplicates}, отозвано={result.marked_deleted}, "
-            f"возвращено={result.restored}, errors={result.errors}"
+            f"duplicates={result.skipped_duplicates}, удалено_мусора={result.deleted_from_pricelist}, "
+            f"errors={result.errors}"
         )
 
         # Формируем отчет
@@ -570,10 +570,8 @@ async def _run_erp_sync(chat_id: int, message_id: int, context: ContextTypes.DEF
         report_lines.append(f"🔗 Привязано ArticlePC: {result.updated}")
         report_lines.append(f"⏭ Пропущено (уже есть): {result.skipped_existing}")
 
-        if result.marked_deleted:
-            report_lines.append(f"🚫 Отозвано 1С (скрыто из прайса): {result.marked_deleted}")
-        if result.restored:
-            report_lines.append(f"♻️ Возвращено в прайс: {result.restored}")
+        if result.deleted_from_pricelist:
+            report_lines.append(f"🚫 Удалено из прайса (мусор из 1С): {result.deleted_from_pricelist}")
 
         if result.skipped_duplicates > 0:
             report_lines.append(f"\n⚠️ Дубликатов кодов: {result.skipped_duplicates}")

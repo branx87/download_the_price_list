@@ -310,18 +310,18 @@ class SyncService:
             if reset_count > 0:
                 logger.info(f"🔄 Сброшен статус для {reset_count} позиций")
 
-            # 7.1 Перепомечаем позиции, отозванные в 1С.
+            # 7.1 Убираем из прайса позиции-«мусор», отозванные в 1С.
             # Вендорский прайс-файл может вернуть позицию в прайс (update_items
-            # поднимает Status), а 1С её уже отозвал — без этого шага она
-            # всплыла бы обратно до следующей ERP-синхронизации.
+            # её добавляет), а 1С её уже отозвал — без этого шага мусор
+            # всплыл бы обратно до следующей ERP-синхронизации.
             try:
                 erp_marks = load_marks(settings.ERP_TOMBSTONE_FILE)
                 if erp_marks:
-                    re_marked = self.repository.mark_erp_deleted(list(erp_marks.keys()))
-                    if re_marked:
-                        logger.info("🚫 Перепомечено отозванных 1С: %d", re_marked)
+                    deleted = self.repository.delete_erp_positions(list(erp_marks.keys()))
+                    if deleted:
+                        logger.info("🚫 Удалено из прайса мусора из 1С: %d", deleted)
             except Exception as e:
-                logger.warning(f"⚠️ Не удалось перепометить отозванные 1С: {e}")
+                logger.warning(f"⚠️ Не удалось удалить мусор из 1С: {e}")
 
             # 8. Создаем Excel отчет
             if self.report_service and result.changes_count > 0:

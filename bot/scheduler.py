@@ -544,12 +544,12 @@ async def _job_erp_sync(context) -> None:
         loop = asyncio.get_event_loop()
         result = await loop.run_in_executor(None, service.sync_from_erp)
 
-        logger.info("[FIX] ERP-синхронизация завершена: added=%s, updated=%s, skipped=%s, отозвано=%s, возвращено=%s",
+        logger.info("[FIX] ERP-синхронизация завершена: added=%s, updated=%s, skipped=%s, удалено_мусора=%s",
                     result.added, result.updated, result.skipped_existing,
-                    result.marked_deleted, result.restored)
+                    result.deleted_from_pricelist)
 
         has_changes = (result.added > 0 or result.updated > 0
-                       or result.marked_deleted > 0 or result.restored > 0)
+                       or result.deleted_from_pricelist > 0)
         logger.info("[FIX] Есть изменения: %s", has_changes)
 
         if not has_changes:
@@ -563,10 +563,8 @@ async def _job_erp_sync(context) -> None:
             f"🔗 Привязано: {result.updated}",
             f"⏭ Пропущено: {result.skipped_existing}",
         ]
-        if result.marked_deleted:
-            lines.append(f"🚫 Отозвано 1С (скрыто из прайса): {result.marked_deleted}")
-        if result.restored:
-            lines.append(f"♻️ Возвращено в прайс: {result.restored}")
+        if result.deleted_from_pricelist:
+            lines.append(f"🚫 Удалено из прайса (мусор из 1С): {result.deleted_from_pricelist}")
         if result.errors:
             lines.append(f"❌ Ошибок: {result.errors}")
 

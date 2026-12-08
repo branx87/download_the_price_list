@@ -15,10 +15,8 @@ class ErpSyncResult:
     duplicate_codes: List[str] = field(default_factory=list)
     error_details: List[str] = field(default_factory=list)
 
-    # Лента отзывов: сколько позиций 1С перестал отдавать (помечено в прайсе),
-    # сколько вернулось в активные после снятия метки в 1С
-    marked_deleted: int = 0
-    restored: int = 0
+    # Лента отзывов: сколько позиций-«мусора» из 1С удалено из прайса
+    deleted_from_pricelist: int = 0
 
     # Детали для отчёта: что именно добавлено/привязано
     added_details: List[Dict[str, str]] = field(default_factory=list)

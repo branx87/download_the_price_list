@@ -377,8 +377,7 @@ class ErpSyncService:
                 f"обновлено_ArticlePC={result.updated}, "
                 f"пропущено_существующих={result.skipped_existing}, "
                 f"дубликатов={result.skipped_duplicates}, "
-                f"отозвано={result.marked_deleted}, "
-                f"возвращено={result.restored}, "
+                f"удалено_мусора={result.deleted_from_pricelist}, "
                 f"ошибок={result.errors}"
             )
 
@@ -419,13 +418,18 @@ class ErpSyncService:
     # ── Лента отзывов (позиции, которые 1С перестал отдавать) ──────────────
 
     def _apply_erp_tombstones(self, result: ErpSyncResult, live_items: List[dict]) -> None:
-        """Обрабатывает ленту отзывов из 1С.
+        """Удаляет из прайса позиции-«мусор», которые 1С перестал отдавать.
 
-        Позиции, которые 1С перестал отдавать (помечены удалением, ##, ДУБЛЬ),
-        помечаем в прайсе как исчезнувшие — иначе они навсегда остаются в
-        выдаче, хотя в 1С их уже нет. Позиции, которые 1С снова отдаёт после
-        снятия метки, возвращаем в активные, но только те, что помечали сами
-        (список ведём в файле) — вендорские «исчезнувшие» не трогаем.
+        Позиция с ПометкаУдаления, ## в наименовании/артикуле или ДУБЛЬ —
+        мусор: пользоваться ею нельзя, поэтому удаляем её из прайса, а не
+        прячем статусом «снято с производства» (такие позиции у поставщика
+        ещё можно купить — это другая история).
+
+        Если метку в 1С сняли, позиция вернётся обычной синхронизацией:
+        по ArticlePC её не найдёт → найдёт по вендору и паре → добавит заново.
+
+        Коды, которые 1С одновременно отдаёт и как живые, и как мусор
+        (бывает при дублях кода), не удаляем — иначе снесём живую позицию.
         """
         try:
             deleted = self.erp_client.fetch_deleted_nomenclature()
@@ -436,8 +440,8 @@ class ErpSyncService:
             return
 
         if deleted is None:
-            # Ленты на стороне 1С ещё нет — метки оставляем как есть
-            logger.warning("[ERP] Лента отзывов недоступна — метки не обновляются")
+            # Ленты на стороне 1С ещё нет — мусор из прайса не убираем
+            logger.warning("[ERP] Лента отзывов недоступна — мусор из прайса не убираем")
             return
 
         now_marks = {}
@@ -451,24 +455,30 @@ class ErpSyncService:
                 'marked_at': datetime.now().isoformat(timespec='seconds'),
             }
 
-        our_marks = self._load_marks()
+        # Код может оказаться и мусором, и живой позицией (дубли кода в 1С).
+        # Такие не трогаем: удаление снесло бы живую позицию.
+        live_codes = {(i.get('code') or '').strip().upper() for i in live_items}
+        ambiguous = [c for c in now_marks if c.upper() in live_codes]
+        if ambiguous:
+            logger.warning(
+                "[ERP] Коды есть и в живых, и в отозванных (%d) — не удаляем: %s",
+                len(ambiguous), ", ".join(ambiguous[:5]),
+            )
+        garbage_codes = {c: m for c, m in now_marks.items() if c not in ambiguous}
 
         try:
-            # 1. Пометить отозванные позиции
-            if now_marks:
-                result.marked_deleted = self.repository.mark_erp_deleted(list(now_marks.keys()))
+            if garbage_codes:
+                result.deleted_from_pricelist = self.repository.delete_erp_positions(
+                    list(garbage_codes.keys())
+                )
                 logger.info(
-                    f"[ERP] Отзывов от 1С: {len(now_marks)}, помечено в прайсе: {result.marked_deleted}"
+                    "[ERP] Мусор из 1С: %d, удалено из прайса: %d",
+                    len(garbage_codes), result.deleted_from_pricelist,
                 )
 
-            # 2. Вернуть позиции, которые 1С снова отдаёт как живые
-            live_codes = {(i.get('code') or '').strip().upper() for i in live_items}
-            to_restore = [code for code in our_marks if code.upper() in live_codes]
-            if to_restore:
-                result.restored = self.repository.restore_erp_positions(to_restore)
-
-            # 3. Обновить список своих меток
-            self._save_marks(now_marks)
+            # Список своих меток: по нему вендорский импорт не вернёт
+            # удалённые позиции обратно в прайс.
+            self._save_marks(garbage_codes)
 
         except Exception as e:
             logger.error(f"[ERP] Ошибка применения ленты отзывов: {e}", exc_info=True)
@@ -479,7 +489,7 @@ class ErpSyncService:
         return Path(settings.ERP_TOMBSTONE_FILE)
 
     def _load_marks(self) -> dict:
-        """Метки отзывов, которые мы поставили сами (для точечного восстановления)."""
+        """Коды позиций, которые мы удалили из прайса по данным 1С."""
         return load_marks(self._marks_file())
 
     def _save_marks(self, marks: dict) -> None:

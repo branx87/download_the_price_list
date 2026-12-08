@@ -575,81 +575,54 @@ class SqlRepository(IRepository):
 
     # ========== отзывы номенклатуры из 1С ==========
 
-    def mark_erp_deleted(self, codes: List[str]) -> int:
-        """Пометить позиции как отозванные по кодам 1С (ArticlePC).
+    def delete_erp_positions(self, codes: List[str]) -> int:
+        """Удалить из прайса позиции, которые 1С отозвал (мусор).
 
-        ERP присылает ленту отзывов: номенклатуру, которую больше нельзя
-        публиковать (помечена удалением, ## в наименовании, ДУБЛЬ). Такие
-        позиции скрываются из прайса тем же статусом, что и вендорские
-        «исчезнувшие»; вручную помеченные 'discontinued' не трогаем.
+        ERP присылает ленту отзывов: номенклатуру, которой нельзя пользоваться
+        (ПометкаУдаления, ## в наименовании/артикуле, ДУБЛЬ). Это не «снято с
+        производства» — такую позицию предлагать нельзя, поэтому строка
+        удаляется из прайса целиком, а не прячется статусом.
+
+        Если метку в 1С сняли, позиция вернётся при следующей синхронизации:
+        по ArticlePC её уже не найти → найдём по вендору и паре → добавим заново.
+
+        Перед удалением пишем в лог, что именно уходит (вендор, артикул,
+        прежний статус) — операция необратимая, её надо видеть.
         """
         if not codes:
             return 0
 
         batch_size = 500
-        updated_count = 0
+        deleted_count = 0
 
         for i in range(0, len(codes), batch_size):
             batch = codes[i:i + batch_size]
             placeholders = ', '.join([f':code{j}' for j in range(len(batch))])
             params = {f'code{j}': c for j, c in enumerate(batch)}
-            params['updated_at'] = datetime.now()
 
-            query = text(f"""
-                UPDATE Total_Price
-                SET Status = 'disappeared',
-                    Price = 0,
-                    PriceText = 'Снят с производства',
-                    updated_at = :updated_at
+            select_query = text(f"""
+                SELECT Vendor, Part_Num, Status
+                FROM Total_Price
                 WHERE ArticlePC IN ({placeholders})
-                  AND (Status IS NULL OR Status <> 'discontinued')
+            """)
+            delete_query = text(f"""
+                DELETE FROM Total_Price
+                WHERE ArticlePC IN ({placeholders})
             """)
 
             with self.SessionLocal() as session:
-                result = session.execute(query, params)
+                rows = session.execute(select_query, params).fetchall()
+                for vendor, part_num, status in rows[:20]:
+                    logger.info("[ERP] Удаляем мусор из 1С: %s | %s | был %s",
+                                vendor, part_num, status)
+                if len(rows) > 20:
+                    logger.info("[ERP] ... и ещё %d позиций", len(rows) - 20)
+                result = session.execute(delete_query, params)
                 session.commit()
-                updated_count += result.rowcount
+                deleted_count += result.rowcount
 
-        logger.info("[ERP] Помечено отозванных позиций: %d", updated_count)
-        return updated_count
-
-    def restore_erp_positions(self, codes: List[str]) -> int:
-        """Вернуть позиции, которые ERP снова считает живыми.
-
-        Возвращаются в активные только позиции из списка кодов (те, что
-        помечали по ленте отзывов) и только из 'disappeared' — вендорские
-        «исчезнувшие» не трогаем, их поднимает вендорский синхронизатор.
-        """
-        if not codes:
-            return 0
-
-        batch_size = 500
-        updated_count = 0
-
-        for i in range(0, len(codes), batch_size):
-            batch = codes[i:i + batch_size]
-            placeholders = ', '.join([f':code{j}' for j in range(len(batch))])
-            params = {f'code{j}': c for j, c in enumerate(batch)}
-            params['updated_at'] = datetime.now()
-
-            query = text(f"""
-                UPDATE Total_Price
-                SET Status = 'active',
-                    Price = 0,
-                    PriceText = 'Цена по запросу',
-                    updated_at = :updated_at
-                WHERE ArticlePC IN ({placeholders})
-                  AND Status = 'disappeared'
-            """)
-
-            with self.SessionLocal() as session:
-                result = session.execute(query, params)
-                session.commit()
-                updated_count += result.rowcount
-
-        if updated_count:
-            logger.info("[ERP] Возвращено в прайс позиций: %d", updated_count)
-        return updated_count
+        logger.info("[ERP] Удалено из прайса позиций-мусора: %d", deleted_count)
+        return deleted_count
 
     def get_disappeared_articles(self, vendor: str) -> Set[str]:
         """Получить артикулы со статусом disappeared."""
