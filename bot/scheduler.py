@@ -531,6 +531,7 @@ async def _job_erp_sync(context) -> None:
         from adapters.erp.erp_client import ErpClient
         from adapters.database.sql_repository import SqlRepository
         from domain.services.erp_sync_service import ErpSyncService
+        from adapters.qdrant.qdrant_nomenclature import QdrantNomenclature
 
         erp_client = ErpClient(
             base_url=settings.ERP_BASE_URL,
@@ -539,17 +540,19 @@ async def _job_erp_sync(context) -> None:
             deleted_url=settings.ERP_DELETED_URL or None,
         )
         repository = SqlRepository(settings.DATABASE_URL)
-        service = ErpSyncService(erp_client, repository)
+        qdrant = QdrantNomenclature(settings.QDRANT_URL, settings.QDRANT_COLLECTION)
+        service = ErpSyncService(erp_client, repository, qdrant=qdrant)
 
         loop = asyncio.get_event_loop()
         result = await loop.run_in_executor(None, service.sync_from_erp)
 
-        logger.info("[FIX] ERP-синхронизация завершена: added=%s, updated=%s, skipped=%s, удалено_мусора=%s",
+        logger.info("[FIX] ERP-синхронизация завершена: added=%s, updated=%s, skipped=%s, удалено_мусора=%s, перепривязано=%s",
                     result.added, result.updated, result.skipped_existing,
-                    result.deleted_from_pricelist)
+                    result.deleted_from_pricelist, result.rebound)
 
         has_changes = (result.added > 0 or result.updated > 0
-                       or result.deleted_from_pricelist > 0)
+                       or result.deleted_from_pricelist > 0
+                       or result.rebound > 0)
         logger.info("[FIX] Есть изменения: %s", has_changes)
 
         if not has_changes:
@@ -565,6 +568,8 @@ async def _job_erp_sync(context) -> None:
         ]
         if result.deleted_from_pricelist:
             lines.append(f"🚫 Удалено из прайса (мусор из 1С): {result.deleted_from_pricelist}")
+        if result.rebound:
+            lines.append(f"♻️ Перепривязано на живой код 1С: {result.rebound}")
         if result.errors:
             lines.append(f"❌ Ошибок: {result.errors}")
 

@@ -317,25 +317,36 @@ class SyncService:
             try:
                 erp_marks = load_marks(settings.ERP_TOMBSTONE_FILE)
                 if erp_marks:
-                    # Удаляем по паре (код 1С + артикул позиции): по одному
-                    # коду можно снести живую строку, если код в базе устарел.
+                    # 1. Возвращаем привязку к живому коду 1С: вендорский файл
+                    #    мог заново создать позицию уже без ArticlePC.
+                    rebound = 0
+                    for code, meta in erp_marks.items():
+                        new_code = meta.get('rebind_to')
+                        vendor = meta.get('vendor')
+                        part_num = meta.get('part_num') or meta.get('article')
+                        if not new_code or not vendor or not part_num:
+                            continue
+                        rebound += self.repository.apply_saved_binding(
+                            vendor, part_num, new_code, code
+                        ) or 0
+                    if rebound:
+                        logger.info("♻️ Возвращено привязок к живому коду 1С: %d", rebound)
+
+                    # 2. Удаляем то, что осталось мусором. По паре (код 1С +
+                    #    артикул позиции): по одному коду можно снести живую
+                    #    строку, если код в базе устарел.
                     pairs = [
-                        (code, meta.get('article', ''))
+                        (code, meta.get('part_num') or meta.get('article'))
                         for code, meta in erp_marks.items()
-                        if meta.get('article')
+                        if not meta.get('rebind_to')
+                        and (meta.get('part_num') or meta.get('article'))
                     ]
-                    without_article = len(erp_marks) - len(pairs)
-                    if without_article:
-                        logger.warning(
-                            "⚠️ У %d отозванных позиций нет артикула — пропускаем",
-                            without_article,
-                        )
                     if pairs:
                         deleted = self.repository.delete_erp_positions(pairs)
                         if deleted:
                             logger.info("🚫 Удалено из прайса мусора из 1С: %d", deleted)
             except Exception as e:
-                logger.warning(f"⚠️ Не удалось удалить мусор из 1С: {e}")
+                logger.warning(f"⚠️ Не удалось применить метки отзывов 1С: {e}")
 
             # 8. Создаем Excel отчет
             if self.report_service and result.changes_count > 0:

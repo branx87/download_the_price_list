@@ -58,6 +58,12 @@ class Settings:
     # По нему понимаем, что именно можно вернуть в активные, когда метку в 1С сняли.
     ERP_TOMBSTONE_FILE = PROJECT_ROOT / "data" / "erp_tombstones.json"
 
+    # Векторная БД (Qdrant): помнит номенклатуру, которую 1С уже не отдаёт.
+    # Нужна, чтобы найти второй код той же позиции (в 1С у позиции бывает
+    # два кода: рабочий и помеченный) и перепривязать строку прайса.
+    QDRANT_URL = os.getenv('QDRANT_URL', 'http://192.168.10.19:6333')
+    QDRANT_COLLECTION = os.getenv('QDRANT_COLLECTION', 'nomenklatura')
+
     # Прокси для Telegram (опционально). Нужен планировщику для быстрой
     # проверки доступности прокси перед отправкой уведомлений.
     PROXY_URL = os.getenv('PROXY_URL', '') or ''

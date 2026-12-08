@@ -16,7 +16,9 @@ class ErpSyncResult:
     error_details: List[str] = field(default_factory=list)
 
     # Лента отзывов: сколько позиций-«мусора» из 1С удалено из прайса
+    # и сколько осталось в прайсе, но с другим (живым) кодом 1С
     deleted_from_pricelist: int = 0
+    rebound: int = 0
 
     # Детали для отчёта: что именно добавлено/привязано
     added_details: List[Dict[str, str]] = field(default_factory=list)

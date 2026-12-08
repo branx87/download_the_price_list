@@ -17,6 +17,7 @@ from domain.services.sync_service import SyncService
 from domain.services.report_service import ReportService
 from adapters.erp.erp_client import ErpClient
 from domain.services.erp_sync_service import ErpSyncService
+from adapters.qdrant.qdrant_nomenclature import QdrantNomenclature
 from adapters.downloaders.upload_downloader import UploadDownloader
 from domain.entities.price_item import PriceItem
 
@@ -551,7 +552,8 @@ async def _run_erp_sync(chat_id: int, message_id: int, context: ContextTypes.DEF
             deleted_url=settings.ERP_DELETED_URL or None,
         )
         repository = SqlRepository(settings.DATABASE_URL)
-        service = ErpSyncService(erp_client, repository)
+        qdrant = QdrantNomenclature(settings.QDRANT_URL, settings.QDRANT_COLLECTION)
+        service = ErpSyncService(erp_client, repository, qdrant=qdrant)
 
         loop = asyncio.get_event_loop()
         result = await loop.run_in_executor(None, service.sync_from_erp)
@@ -560,7 +562,7 @@ async def _run_erp_sync(chat_id: int, message_id: int, context: ContextTypes.DEF
             f"[ERP] Синхронизация завершена: received={result.total_received}, "
             f"added={result.added}, linked={result.updated}, skipped={result.skipped_existing}, "
             f"duplicates={result.skipped_duplicates}, удалено_мусора={result.deleted_from_pricelist}, "
-            f"errors={result.errors}"
+            f"перепривязано={result.rebound}, errors={result.errors}"
         )
 
         # Формируем отчет
@@ -572,6 +574,8 @@ async def _run_erp_sync(chat_id: int, message_id: int, context: ContextTypes.DEF
 
         if result.deleted_from_pricelist:
             report_lines.append(f"🚫 Удалено из прайса (мусор из 1С): {result.deleted_from_pricelist}")
+        if result.rebound:
+            report_lines.append(f"♻️ Перепривязано на живой код 1С: {result.rebound}")
 
         if result.skipped_duplicates > 0:
             report_lines.append(f"\n⚠️ Дубликатов кодов: {result.skipped_duplicates}")

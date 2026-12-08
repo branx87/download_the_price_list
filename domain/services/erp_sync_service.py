@@ -27,9 +27,13 @@ def _norm_article(value: str) -> str:
 class ErpSyncService:
     """Сервис синхронизации номенклатуры из 1C-ERP"""
 
-    def __init__(self, erp_client: ErpClient, repository: SqlRepository):
+    def __init__(self, erp_client: ErpClient, repository: SqlRepository, qdrant=None):
         self.erp_client = erp_client
         self.repository = repository
+        #: Векторная БД (Qdrant) — источник запасных кодов 1С для позиций,
+        #: у которых в базе остался код «мусорного» элемента. Может быть None —
+        #: тогда отозванные позиции просто удаляются.
+        self.qdrant = qdrant
 
     def sync_from_erp(self) -> ErpSyncResult:
         """
@@ -428,18 +432,20 @@ class ErpSyncService:
     # ── Лента отзывов (позиции, которые 1С перестал отдавать) ──────────────
 
     def _apply_erp_tombstones(self, result: ErpSyncResult, live_items: List[dict]) -> None:
-        """Удаляет из прайса позиции-«мусор», которые 1С перестал отдавать.
+        """Перепривязывает или удаляет позиции, которые 1С перестал отдавать.
 
-        Позиция с ПометкаУдаления, ## в наименовании/артикуле или ДУБЛЬ —
-        мусор: пользоваться ею нельзя, поэтому удаляем её из прайса, а не
-        прячем статусом «снято с производства» (такие позиции у поставщика
-        ещё можно купить — это другая история).
+        В 1С бывает два элемента с ОДНИМ артикулом: рабочий и помеченный
+        (## не использовать, ДУБЛЬ, ПометкаУдаления). Рабочий элемент может
+        не попасть в выгрузку (окно 7 дней по версиям + остатки), и тогда
+        строка прайса остаётся с кодом «мусорного» элемента. Удалять её нельзя:
+        позиция живая, устарел только код.
 
-        Если метку в 1С сняли, позиция вернётся обычной синхронизацией:
-        по ArticlePC её не найдёт → найдёт по вендору и паре → добавит заново.
-
-        Коды, которые 1С одновременно отдаёт и как живые, и как мусор
-        (бывает при дублях кода), не удаляем — иначе снесём живую позицию.
+        Поэтому сначала ищем другой код той же позиции:
+          1. в живой выгрузке 1С — самый свежий источник;
+          2. в векторной БД (Qdrant) — там помнятся оба элемента, даже если
+             рабочий давно не редактировался.
+        Код найден — просто меняем ArticlePC, позиция остаётся в прайсе.
+        Другого кода нет — позиция действительно мусор, удаляем строку.
         """
         try:
             deleted = self.erp_client.fetch_deleted_nomenclature()
@@ -462,64 +468,90 @@ class ErpSyncService:
             now_marks[code] = {
                 'reason': item.get('reason', ''),
                 'date_modified': item.get('date_modified', ''),
+                'manufacturer': (item.get('manufacturer') or '').strip(),
                 'article': (item.get('article') or '').strip(),
                 'marked_at': datetime.now().isoformat(timespec='seconds'),
             }
 
-        # Код в базе бывает устаревшим: у одной позиции в 1С может быть два кода,
-        # и новый не перезаписывает старый (защита от «пинг-понга»). Поэтому
-        # удаляем строку, только если совпали И код, И артикул позиции. И если
-        # тот же артикул пришёл в живой выгрузке — позиция жива, не трогаем.
-        live_codes = {(i.get('code') or '').strip().upper() for i in live_items}
-        live_articles = {_norm_article(i.get('article') or '') for i in live_items}
-        live_articles.discard('')
+        # Живая выгрузка: артикул -> код. Если позиция в этом цикле пришла,
+        # её код актуальный — перепривязываем на него.
+        live_by_article = {}
+        for item in live_items:
+            code = (item.get('code') or '').strip()
+            article = _norm_article(item.get('article') or '')
+            if code and article:
+                live_by_article.setdefault(article, code)
 
-        pairs = []
-        garbage_marks = {}
-        skipped_live_code = []
-        skipped_live_article = []
+        garbage_codes = set(now_marks)
+        to_delete = []
+        rebound = 0
+
+        # Строки прайса по отозванным кодам — одним запросом пачками.
+        rows_by_code = {}
+        for article_pc, vendor, part_num, status in self.repository.find_rows_by_article_pcs(
+                list(garbage_codes)):
+            rows_by_code.setdefault(article_pc, []).append((vendor, part_num, status))
 
         for code, meta in now_marks.items():
-            if code.upper() in live_codes:
-                # этот код 1С отдаёт как живой — не удаляем
-                skipped_live_code.append(code)
+            rows = rows_by_code.get(code, [])
+            if not rows:
                 continue
+
             article = meta.get('article', '')
             article_norm = _norm_article(article)
-            if article_norm and article_norm in live_articles:
-                # тот же артикул пришёл в живой выгрузке — позиция жива
-                skipped_live_article.append(code)
-                continue
-            pairs.append((code, article))
-            garbage_marks[code] = meta
+            manufacturer = meta.get('manufacturer', '')
 
-        if skipped_live_code:
-            logger.warning(
-                "[ERP] Код есть и в живых, и в отозванных (%d) — не удаляем: %s",
-                len(skipped_live_code), ", ".join(skipped_live_code[:5]),
+            for vendor, part_num, status in rows:
+                new_code = live_by_article.get(article_norm)
+
+                if not new_code and self.qdrant is not None:
+                    try:
+                        candidates = self.qdrant.find_codes(
+                            article, manufacturer, exclude=garbage_codes
+                        )
+                    except Exception as e:
+                        # Qdrant недоступен — не удаляем: нечем проверить,
+                        # есть ли у позиции другой живой код.
+                        logger.error(
+                            "[ERP] Qdrant недоступен (%s) — код %s не трогаем", e, code
+                        )
+                        result.errors += 1
+                        continue
+                    if candidates:
+                        new_code = candidates[0]
+
+                if new_code and new_code != code:
+                    changed = self.repository.rebind_article_pc(
+                        code, new_code, vendor=vendor, part_num=part_num
+                    )
+                    rebound += changed
+                    if changed:
+                        logger.info(
+                            "[ERP] Код устарел, перепривязано: %s -> %s | %s | %s | был %s",
+                            code, new_code, vendor, part_num, status,
+                        )
+                        meta['rebind_to'] = new_code
+                        meta['vendor'] = vendor
+                        meta['part_num'] = part_num
+                    continue
+
+                # Другого кода нет — позиция действительно мусор.
+                to_delete.append((code, part_num or article))
+                meta['vendor'] = vendor
+                meta['part_num'] = part_num or article
+
+        result.rebound = rebound
+        if to_delete:
+            result.deleted_from_pricelist = self.repository.delete_erp_positions(to_delete)
+            logger.info(
+                "[ERP] Мусор из 1С: удалено из прайса: %d", result.deleted_from_pricelist
             )
-        if skipped_live_article:
-            logger.warning(
-                "[ERP] Позиция живая (артикул пришёл в выгрузке), но код отозван (%d) — не удаляем: %s",
-                len(skipped_live_article), ", ".join(skipped_live_article[:5]),
-            )
+        if rebound:
+            logger.info("[ERP] Перепривязано на живой код 1С: %d", rebound)
 
-        try:
-            if pairs:
-                result.deleted_from_pricelist = self.repository.delete_erp_positions(pairs)
-                logger.info(
-                    "[ERP] Мусор из 1С: %d, удалено из прайса: %d",
-                    len(pairs), result.deleted_from_pricelist,
-                )
-
-            # Список своих меток: по нему вендорский импорт не вернёт
-            # удалённые позиции обратно в прайс.
-            self._save_marks(garbage_marks)
-
-        except Exception as e:
-            logger.error(f"[ERP] Ошибка применения ленты отзывов: {e}", exc_info=True)
-            result.errors += 1
-            result.error_details.append(f"Ошибка применения ленты отзывов: {e}")
+        # Список своих меток: по нему вендорский импорт не вернёт удалённые
+        # позиции обратно в прайс и не потеряет привязку к живому коду.
+        self._save_marks(now_marks)
 
     def _marks_file(self) -> Path:
         return Path(settings.ERP_TOMBSTONE_FILE)

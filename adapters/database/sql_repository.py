@@ -643,6 +643,83 @@ class SqlRepository(IRepository):
         logger.info("[ERP] Удалено из прайса позиций-мусора: %d", deleted_count)
         return deleted_count
 
+    def find_rows_by_article_pcs(self, codes: List[str]) -> List[tuple]:
+        """Строки прайса по списку кодов 1С: (ArticlePC, Vendor, Part_Num, Status).
+
+        Нужно, чтобы понять, какие именно позиции прайса перепривязать на
+        другой код 1С (или удалить, если другого кода нет). Коды идут
+        пачками по 500 — иначе на каждую позицию из ленты отзывов был бы
+        отдельный запрос.
+        """
+        if not codes:
+            return []
+
+        batch_size = 500
+        found = []
+        for i in range(0, len(codes), batch_size):
+            batch = codes[i:i + batch_size]
+            placeholders = ', '.join([f':code{j}' for j in range(len(batch))])
+            params = {f'code{j}': c for j, c in enumerate(batch)}
+            with self.SessionLocal() as session:
+                found.extend(session.execute(text(f"""
+                    SELECT ArticlePC, Vendor, Part_Num, Status
+                    FROM Total_Price
+                    WHERE ArticlePC IN ({placeholders})
+                """), params).fetchall())
+        return [(r[0], r[1], r[2], r[3]) for r in found]
+
+    def rebind_article_pc(self, old_code: str, new_code: str,
+                          vendor: str = None, part_num: str = None) -> int:
+        """Перепривязать строку на другой код 1С той же позиции.
+
+        Код в базе устарел (позиция с двумя кодами в 1С), а сама позиция жива —
+        меняем только ArticlePC, остальные поля строки не трогаем.
+        """
+        params = {'old_code': old_code, 'new_code': new_code, 'updated_at': datetime.now()}
+        where = "ArticlePC = :old_code"
+        if vendor is not None:
+            where += " AND Vendor = :vendor"
+            params['vendor'] = vendor
+        if part_num is not None:
+            where += " AND Part_Num = :part_num"
+            params['part_num'] = part_num
+
+        with self.SessionLocal() as session:
+            result = session.execute(text(f"""
+                UPDATE Total_Price
+                SET ArticlePC = :new_code,
+                    updated_at = :updated_at
+                WHERE {where}
+            """), params)
+            session.commit()
+            return result.rowcount
+
+    def apply_saved_binding(self, vendor: str, part_num: str,
+                            new_code: str, old_code: str) -> int:
+        """Вернуть привязку к живому коду 1С после вендорского импорта.
+
+        Вендорский прайс-файл мог заново создать позицию уже без ArticlePC —
+        тогда возвращаем ей код живой позиции из 1С, чтобы она не потеряла
+        связь с 1С (и не превратилась в «неизвестную»).
+        """
+        with self.SessionLocal() as session:
+            result = session.execute(text("""
+                UPDATE Total_Price
+                SET ArticlePC = :new_code,
+                    updated_at = :updated_at
+                WHERE Vendor = :vendor
+                  AND Part_Num = :part_num
+                  AND (ArticlePC IS NULL OR ArticlePC = '' OR ArticlePC = :old_code)
+            """), {
+                'vendor': vendor,
+                'part_num': part_num,
+                'new_code': new_code,
+                'old_code': old_code,
+                'updated_at': datetime.now(),
+            })
+            session.commit()
+            return result.rowcount
+
     def get_disappeared_articles(self, vendor: str) -> Set[str]:
         """Получить артикулы со статусом disappeared."""
 
