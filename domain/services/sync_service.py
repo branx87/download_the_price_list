@@ -317,9 +317,23 @@ class SyncService:
             try:
                 erp_marks = load_marks(settings.ERP_TOMBSTONE_FILE)
                 if erp_marks:
-                    deleted = self.repository.delete_erp_positions(list(erp_marks.keys()))
-                    if deleted:
-                        logger.info("🚫 Удалено из прайса мусора из 1С: %d", deleted)
+                    # Удаляем по паре (код 1С + артикул позиции): по одному
+                    # коду можно снести живую строку, если код в базе устарел.
+                    pairs = [
+                        (code, meta.get('article', ''))
+                        for code, meta in erp_marks.items()
+                        if meta.get('article')
+                    ]
+                    without_article = len(erp_marks) - len(pairs)
+                    if without_article:
+                        logger.warning(
+                            "⚠️ У %d отозванных позиций нет артикула — пропускаем",
+                            without_article,
+                        )
+                    if pairs:
+                        deleted = self.repository.delete_erp_positions(pairs)
+                        if deleted:
+                            logger.info("🚫 Удалено из прайса мусора из 1С: %d", deleted)
             except Exception as e:
                 logger.warning(f"⚠️ Не удалось удалить мусор из 1С: {e}")
 

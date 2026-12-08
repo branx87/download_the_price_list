@@ -575,49 +575,68 @@ class SqlRepository(IRepository):
 
     # ========== отзывы номенклатуры из 1С ==========
 
-    def delete_erp_positions(self, codes: List[str]) -> int:
+    def delete_erp_positions(self, pairs: List[tuple]) -> int:
         """Удалить из прайса позиции, которые 1С отозвал (мусор).
 
-        ERP присылает ленту отзывов: номенклатуру, которой нельзя пользоваться
-        (ПометкаУдаления, ## в наименовании/артикуле, ДУБЛЬ). Это не «снято с
-        производства» — такую позицию предлагать нельзя, поэтому строка
-        удаляется из прайса целиком, а не прячется статусом.
+        pairs — список (код 1С, артикул позиции) из ленты отзывов.
+
+        Удаляем строку только если совпали ОБА признака: ArticlePC строки равен
+        коду отозванной позиции И артикул строки равен артикулу этой позиции.
+        Одного кода мало: в базе у позиции может лежать устаревший код (когда
+        одна позиция имела два кода в 1С, новый не перезаписывается — защита
+        от «пинг-понга»), и удаление по одному коду снесло бы живую, нормальную
+        позицию.
 
         Если метку в 1С сняли, позиция вернётся при следующей синхронизации:
         по ArticlePC её уже не найти → найдём по вендору и паре → добавим заново.
 
-        Перед удалением пишем в лог, что именно уходит (вендор, артикул,
+        Перед удалением пишем в лог, что именно уходит (код, вендор, артикул,
         прежний статус) — операция необратимая, её надо видеть.
         """
-        if not codes:
+        if not pairs:
             return 0
 
         batch_size = 500
         deleted_count = 0
 
-        for i in range(0, len(codes), batch_size):
-            batch = codes[i:i + batch_size]
-            placeholders = ', '.join([f':code{j}' for j in range(len(batch))])
-            params = {f'code{j}': c for j, c in enumerate(batch)}
-
-            select_query = text(f"""
-                SELECT Vendor, Part_Num, Status
-                FROM Total_Price
-                WHERE ArticlePC IN ({placeholders})
-            """)
-            delete_query = text(f"""
-                DELETE FROM Total_Price
-                WHERE ArticlePC IN ({placeholders})
-            """)
+        for i in range(0, len(pairs), batch_size):
+            batch = pairs[i:i + batch_size]
 
             with self.SessionLocal() as session:
-                rows = session.execute(select_query, params).fetchall()
-                for vendor, part_num, status in rows[:20]:
-                    logger.info("[ERP] Удаляем мусор из 1С: %s | %s | был %s",
-                                vendor, part_num, status)
+                session.execute(text("""
+                    CREATE TABLE #tmp_garbage (
+                        code NVARCHAR(64),
+                        article NVARCHAR(300)
+                    )
+                """))
+                session.execute(
+                    text("INSERT INTO #tmp_garbage (code, article) VALUES (:code, :article)"),
+                    [{"code": code, "article": article} for code, article in batch],
+                )
+
+                match = """
+                    UPPER(REPLACE(REPLACE(tp.Part_Num, ' ', ''), CHAR(9), ''))
+                        = UPPER(REPLACE(REPLACE(g.article, ' ', ''), CHAR(9), ''))
+                """
+
+                rows = session.execute(text(f"""
+                    SELECT tp.Vendor, tp.Part_Num, tp.ArticlePC, tp.Status
+                    FROM Total_Price tp
+                    INNER JOIN #tmp_garbage g ON tp.ArticlePC = g.code
+                    WHERE {match}
+                """)).fetchall()
+
+                for vendor, part_num, article_pc, status in rows[:20]:
+                    logger.info("[ERP] Удаляем мусор из 1С: код %s | %s | %s | был %s",
+                                article_pc, vendor, part_num, status)
                 if len(rows) > 20:
                     logger.info("[ERP] ... и ещё %d позиций", len(rows) - 20)
-                result = session.execute(delete_query, params)
+
+                result = session.execute(text(f"""
+                    DELETE tp FROM Total_Price tp
+                    INNER JOIN #tmp_garbage g ON tp.ArticlePC = g.code
+                    WHERE {match}
+                """))
                 session.commit()
                 deleted_count += result.rowcount
 

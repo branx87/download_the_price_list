@@ -1,4 +1,5 @@
 import logging
+import re
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -12,6 +13,15 @@ from domain.services.data_normalizer import DataNormalizer
 from domain.services.erp_tombstone_store import load_marks, save_marks
 
 logger = logging.getLogger(__name__)
+
+
+def _norm_article(value: str) -> str:
+    """Артикул в сравнимом виде: без пробелов и табуляций, верхний регистр.
+
+    Тот же формат, что и в SQL (UPPER + REPLACE пробелов), — чтобы
+    python-фильтр и удаление в базе считали одно и то же.
+    """
+    return re.sub(r'\s+', '', (value or '').strip().upper())
 
 
 class ErpSyncService:
@@ -452,33 +462,59 @@ class ErpSyncService:
             now_marks[code] = {
                 'reason': item.get('reason', ''),
                 'date_modified': item.get('date_modified', ''),
+                'article': (item.get('article') or '').strip(),
                 'marked_at': datetime.now().isoformat(timespec='seconds'),
             }
 
-        # Код может оказаться и мусором, и живой позицией (дубли кода в 1С).
-        # Такие не трогаем: удаление снесло бы живую позицию.
+        # Код в базе бывает устаревшим: у одной позиции в 1С может быть два кода,
+        # и новый не перезаписывает старый (защита от «пинг-понга»). Поэтому
+        # удаляем строку, только если совпали И код, И артикул позиции. И если
+        # тот же артикул пришёл в живой выгрузке — позиция жива, не трогаем.
         live_codes = {(i.get('code') or '').strip().upper() for i in live_items}
-        ambiguous = [c for c in now_marks if c.upper() in live_codes]
-        if ambiguous:
+        live_articles = {_norm_article(i.get('article') or '') for i in live_items}
+        live_articles.discard('')
+
+        pairs = []
+        garbage_marks = {}
+        skipped_live_code = []
+        skipped_live_article = []
+
+        for code, meta in now_marks.items():
+            if code.upper() in live_codes:
+                # этот код 1С отдаёт как живой — не удаляем
+                skipped_live_code.append(code)
+                continue
+            article = meta.get('article', '')
+            article_norm = _norm_article(article)
+            if article_norm and article_norm in live_articles:
+                # тот же артикул пришёл в живой выгрузке — позиция жива
+                skipped_live_article.append(code)
+                continue
+            pairs.append((code, article))
+            garbage_marks[code] = meta
+
+        if skipped_live_code:
             logger.warning(
-                "[ERP] Коды есть и в живых, и в отозванных (%d) — не удаляем: %s",
-                len(ambiguous), ", ".join(ambiguous[:5]),
+                "[ERP] Код есть и в живых, и в отозванных (%d) — не удаляем: %s",
+                len(skipped_live_code), ", ".join(skipped_live_code[:5]),
             )
-        garbage_codes = {c: m for c, m in now_marks.items() if c not in ambiguous}
+        if skipped_live_article:
+            logger.warning(
+                "[ERP] Позиция живая (артикул пришёл в выгрузке), но код отозван (%d) — не удаляем: %s",
+                len(skipped_live_article), ", ".join(skipped_live_article[:5]),
+            )
 
         try:
-            if garbage_codes:
-                result.deleted_from_pricelist = self.repository.delete_erp_positions(
-                    list(garbage_codes.keys())
-                )
+            if pairs:
+                result.deleted_from_pricelist = self.repository.delete_erp_positions(pairs)
                 logger.info(
                     "[ERP] Мусор из 1С: %d, удалено из прайса: %d",
-                    len(garbage_codes), result.deleted_from_pricelist,
+                    len(pairs), result.deleted_from_pricelist,
                 )
 
             # Список своих меток: по нему вендорский импорт не вернёт
             # удалённые позиции обратно в прайс.
-            self._save_marks(garbage_codes)
+            self._save_marks(garbage_marks)
 
         except Exception as e:
             logger.error(f"[ERP] Ошибка применения ленты отзывов: {e}", exc_info=True)
