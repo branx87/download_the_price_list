@@ -9,6 +9,10 @@
 Векторный индекс (Qdrant, коллекция nomenklatura) помнит оба элемента:
 по нему находим второй код той же позиции и перепривязываем ArticlePC.
 
+Ключ поиска берём из строки Total_Price (артикул + вендор), а не из ленты
+отзывов: в 1С маркер «## не использовать» может попасть в поле артикула,
+и такой артикул в индексе не найдёт.
+
 Обращаемся по REST (без qdrant-client — в проекте его нет, нужен один POST
 /points/scroll по фильтру article).
 """
@@ -68,12 +72,14 @@ class QdrantNomenclature:
         resp.raise_for_status()
         return resp.json().get('result', {}).get('points', [])
 
-    def find_codes(self, article: str, manufacturer: str = '', exclude=()) -> list:
-        """Коды 1С по артикулу позиции.
+    def find_entries(self, article: str, manufacturer: str = '') -> list:
+        """Точки по артикулу позиции: [{'code', 'manufacturer', 'article'}].
 
-        exclude — коды, которые не подходят (например, отозванный).
-        Возвращает [] и поднимает исключение, если Qdrant недоступен —
-        вызывающий обязан отличать «не нашлось» от «не спросили».
+        manufacturer задаётся, если известен: сначала строгий поиск
+        (артикул + производитель), а если ничего — только по артикулу
+        (в индексе производитель может быть записан иначе: ИЭК / IEK).
+        Пустой список и исключение — разные вещи: исключение значит,
+        что Qdrant недоступен, и вызывающий обязан это учесть.
         """
         article = (article or '').strip()
         manufacturer = (manufacturer or '').strip()
@@ -84,31 +90,23 @@ class QdrantNomenclature:
         if cache_key in self._cache:
             return self._cache[cache_key]
 
-        excluded = {c for c in exclude if c}
-
-        def _codes_of(points):
-            codes = []
+        def _entries(points):
+            out = []
             for point in points:
                 payload = point.get('payload') or {}
                 code = (payload.get('code') or '').strip()
-                if code and code not in excluded and code not in codes:
-                    codes.append(code)
-            return codes
+                if not code:
+                    continue
+                out.append({
+                    'code': code,
+                    'manufacturer': (payload.get('manufacturer') or '').strip(),
+                    'article': (payload.get('article') or '').strip(),
+                })
+            return out
 
-        points = self._scroll_by_article(article, manufacturer)
-        codes = _codes_of(points)
+        entries = _entries(self._scroll_by_article(article, manufacturer))
+        if not entries and manufacturer:
+            entries = _entries(self._scroll_by_article(article, ''))
 
-        if not codes and manufacturer:
-            # Производитель в индексе может отличаться написанием (ИЭК / IEK) —
-            # тогда ищем только по артикулу и сверяем производителя сами.
-            points = self._scroll_by_article(article, '')
-            wanted = manufacturer.upper()
-            for point in points:
-                payload = point.get('payload') or {}
-                mfr = (payload.get('manufacturer') or '').strip().upper()
-                code = (payload.get('code') or '').strip()
-                if code and code not in excluded and code not in codes and mfr == wanted:
-                    codes.append(code)
-
-        self._cache[cache_key] = codes
-        return codes
+        self._cache[cache_key] = entries
+        return entries

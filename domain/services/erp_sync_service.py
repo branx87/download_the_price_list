@@ -24,6 +24,30 @@ def _norm_article(value: str) -> str:
     return re.sub(r'\s+', '', (value or '').strip().upper())
 
 
+def _clean_marker(text: str) -> str:
+    """Убирает маркеры «##» и «не использовать» из артикула/наименования 1С."""
+    cleaned = (text or '').replace('##', ' ')
+    cleaned = re.sub(r'(?i)не\s+использовать\w*', ' ', cleaned)
+    return re.sub(r'\s+', ' ', cleaned).strip(' -;,.')
+def _same_vendor(a: str, b: str, synonyms_map: dict = None) -> bool:
+    """Один ли это вендор (с учётом синонимов ИЭК / IEK и т.п.).
+
+    Вендор в строке Total_Price и вендор в индексе Qdrant могут быть
+    записаны по-разному, поэтому сравниваем и напрямую, и через таблицу
+    синонимов VendorSynonyms.
+    """
+    if not a or not b:
+        return False
+    synonyms_map = synonyms_map or {}
+    na = DataNormalizer.normalize_vendor_name(a)
+    nb = DataNormalizer.normalize_vendor_name(b)
+    if na == nb:
+        return True
+    canon_a = {na, str(synonyms_map.get(na) or a).strip().upper()}
+    canon_b = {nb, str(synonyms_map.get(nb) or b).strip().upper()}
+    return bool(canon_a & canon_b)
+
+
 class ErpSyncService:
     """Сервис синхронизации номенклатуры из 1C-ERP"""
 
@@ -382,7 +406,7 @@ class ErpSyncService:
                 self.repository.bulk_update_raw_values(to_update_raw_values)
 
             # 10. Лента отзывов: позиции, которые 1С больше не отдаёт
-            self._apply_erp_tombstones(result, unique_items)
+            self._apply_erp_tombstones(result, unique_items, synonyms_map)
 
             logger.info(
                 f"Синхронизация 1C-ERP завершена: "
@@ -431,7 +455,8 @@ class ErpSyncService:
 
     # ── Лента отзывов (позиции, которые 1С перестал отдавать) ──────────────
 
-    def _apply_erp_tombstones(self, result: ErpSyncResult, live_items: List[dict]) -> None:
+    def _apply_erp_tombstones(self, result: ErpSyncResult, live_items: List[dict],
+                               synonyms_map: dict = None) -> None:
         """Перепривязывает или удаляет позиции, которые 1С перестал отдавать.
 
         В 1С бывает два элемента с ОДНИМ артикулом: рабочий и помеченный
@@ -482,6 +507,7 @@ class ErpSyncService:
             if code and article:
                 live_by_article.setdefault(article, code)
 
+        synonyms_map = synonyms_map or {}
         garbage_codes = set(now_marks)
         to_delete = []
         rebound = 0
@@ -498,16 +524,17 @@ class ErpSyncService:
                 continue
 
             article = meta.get('article', '')
-            article_norm = _norm_article(article)
-            manufacturer = meta.get('manufacturer', '')
 
             for vendor, part_num, status in rows:
-                new_code = live_by_article.get(article_norm)
+                # Ключ поиска берём из строки Total_Price (артикул + вендор):
+                # в 1С маркер «## не использовать» может попасть в поле артикула,
+                # и по такому артикулу в индексе ничего не найдётся.
+                new_code = live_by_article.get(_norm_article(part_num or ''))
 
                 if not new_code and self.qdrant is not None:
                     try:
-                        candidates = self.qdrant.find_codes(
-                            article, manufacturer, exclude=garbage_codes
+                        new_code = self._find_alternative_code(
+                            vendor, part_num, meta, garbage_codes, synonyms_map
                         )
                     except Exception as e:
                         # Qdrant недоступен — не удаляем: нечем проверить,
@@ -517,8 +544,6 @@ class ErpSyncService:
                         )
                         result.errors += 1
                         continue
-                    if candidates:
-                        new_code = candidates[0]
 
                 if new_code and new_code != code:
                     changed = self.repository.rebind_article_pc(
@@ -552,6 +577,50 @@ class ErpSyncService:
         # Список своих меток: по нему вендорский импорт не вернёт удалённые
         # позиции обратно в прайс и не потеряет привязку к живому коду.
         self._save_marks(now_marks)
+
+    def _find_alternative_code(self, vendor: str, part_num: str, meta: dict,
+                               garbage_codes: set, synonyms_map: dict) -> str:
+        """Ищет другой код 1С для той же позиции (в векторной БД Qdrant).
+
+        Ключи поиска — по очереди:
+          1. артикул строки прайса (+ вендор строки) — он чистый, без маркеров;
+          2. артикул 1С без маркера «## не использовать»;
+          3. артикул 1С как есть.
+
+        Кандидат подходит, если его производитель совпадает с вендором строки
+        (с учётом синонимов ИЭК/IEK) — иначе это чужая позиция с тем же
+        артикулом.
+        """
+        if self.qdrant is None:
+            return ''
+
+        row_article = (part_num or '').strip()
+        mfr_1c = (meta.get('manufacturer') or '').strip()
+        raw_article = (meta.get('article') or '').strip()
+
+        keys = []
+        if row_article:
+            keys.append((row_article, (vendor or '').strip()))
+        clean_article = _clean_marker(raw_article)
+        if clean_article and (clean_article, mfr_1c) not in keys:
+            keys.append((clean_article, mfr_1c))
+        if raw_article and (raw_article, mfr_1c) not in keys:
+            keys.append((raw_article, mfr_1c))
+
+        for article, manufacturer in keys:
+            entries = self.qdrant.find_entries(article, manufacturer)
+            candidates = [e for e in entries if e['code'] not in garbage_codes]
+            if not candidates:
+                continue
+            for entry in candidates:
+                if _same_vendor(entry['manufacturer'], vendor, synonyms_map):
+                    return entry['code']
+            # Вендор из индекса не совпал — берём кандидата только если
+            # вендор из 1С совпадает с вендором строки прайса.
+            if mfr_1c and _same_vendor(mfr_1c, vendor, synonyms_map):
+                return candidates[0]['code']
+
+        return ''
 
     def _marks_file(self) -> Path:
         return Path(settings.ERP_TOMBSTONE_FILE)
