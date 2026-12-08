@@ -547,7 +547,8 @@ async def _run_erp_sync(chat_id: int, message_id: int, context: ContextTypes.DEF
         erp_client = ErpClient(
             base_url=settings.ERP_BASE_URL,
             login=settings.ONE_C_LOGIN,
-            password=settings.ONE_C_PASSWORD
+            password=settings.ONE_C_PASSWORD,
+            deleted_url=settings.ERP_DELETED_URL or None,
         )
         repository = SqlRepository(settings.DATABASE_URL)
         service = ErpSyncService(erp_client, repository)
@@ -558,7 +559,8 @@ async def _run_erp_sync(chat_id: int, message_id: int, context: ContextTypes.DEF
         logger.info(
             f"[ERP] Синхронизация завершена: received={result.total_received}, "
             f"added={result.added}, linked={result.updated}, skipped={result.skipped_existing}, "
-            f"duplicates={result.skipped_duplicates}, errors={result.errors}"
+            f"duplicates={result.skipped_duplicates}, отозвано={result.marked_deleted}, "
+            f"возвращено={result.restored}, errors={result.errors}"
         )
 
         # Формируем отчет
@@ -567,6 +569,11 @@ async def _run_erp_sync(chat_id: int, message_id: int, context: ContextTypes.DEF
         report_lines.append(f"➕ Добавлено новых: {result.added}")
         report_lines.append(f"🔗 Привязано ArticlePC: {result.updated}")
         report_lines.append(f"⏭ Пропущено (уже есть): {result.skipped_existing}")
+
+        if result.marked_deleted:
+            report_lines.append(f"🚫 Отозвано 1С (скрыто из прайса): {result.marked_deleted}")
+        if result.restored:
+            report_lines.append(f"♻️ Возвращено в прайс: {result.restored}")
 
         if result.skipped_duplicates > 0:
             report_lines.append(f"\n⚠️ Дубликатов кодов: {result.skipped_duplicates}")

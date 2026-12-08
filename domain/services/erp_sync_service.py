@@ -1,5 +1,7 @@
 import logging
 from collections import Counter
+from datetime import datetime
+from pathlib import Path
 from typing import List
 
 from adapters.erp.erp_client import ErpClient
@@ -7,6 +9,7 @@ from adapters.database.sql_repository import SqlRepository
 from config.settings import settings
 from domain.entities.erp_sync_result import ErpSyncResult
 from domain.services.data_normalizer import DataNormalizer
+from domain.services.erp_tombstone_store import load_marks, save_marks
 
 logger = logging.getLogger(__name__)
 
@@ -364,6 +367,9 @@ class ErpSyncService:
                 logger.info(f"Обновление vendor/part_num до raw значений для {len(to_update_raw_values)} позиций...")
                 self.repository.bulk_update_raw_values(to_update_raw_values)
 
+            # 10. Лента отзывов: позиции, которые 1С больше не отдаёт
+            self._apply_erp_tombstones(result, unique_items)
+
             logger.info(
                 f"Синхронизация 1C-ERP завершена: "
                 f"получено={result.total_received}, "
@@ -371,6 +377,8 @@ class ErpSyncService:
                 f"обновлено_ArticlePC={result.updated}, "
                 f"пропущено_существующих={result.skipped_existing}, "
                 f"дубликатов={result.skipped_duplicates}, "
+                f"отозвано={result.marked_deleted}, "
+                f"возвращено={result.restored}, "
                 f"ошибок={result.errors}"
             )
 
@@ -407,3 +415,73 @@ class ErpSyncService:
                 seen_codes.add(code)
 
         return unique_items, duplicate_codes
+
+    # ── Лента отзывов (позиции, которые 1С перестал отдавать) ──────────────
+
+    def _apply_erp_tombstones(self, result: ErpSyncResult, live_items: List[dict]) -> None:
+        """Обрабатывает ленту отзывов из 1С.
+
+        Позиции, которые 1С перестал отдавать (помечены удалением, ##, ДУБЛЬ),
+        помечаем в прайсе как исчезнувшие — иначе они навсегда остаются в
+        выдаче, хотя в 1С их уже нет. Позиции, которые 1С снова отдаёт после
+        снятия метки, возвращаем в активные, но только те, что помечали сами
+        (список ведём в файле) — вендорские «исчезнувшие» не трогаем.
+        """
+        try:
+            deleted = self.erp_client.fetch_deleted_nomenclature()
+        except Exception as e:
+            logger.error(f"[ERP] Не удалось получить ленту отзывов: {e}", exc_info=True)
+            result.errors += 1
+            result.error_details.append(f"Ошибка ленты отзывов: {e}")
+            return
+
+        if deleted is None:
+            # Ленты на стороне 1С ещё нет — метки оставляем как есть
+            logger.warning("[ERP] Лента отзывов недоступна — метки не обновляются")
+            return
+
+        now_marks = {}
+        for item in deleted:
+            code = (item.get('code') or '').strip()
+            if not code:
+                continue
+            now_marks[code] = {
+                'reason': item.get('reason', ''),
+                'date_modified': item.get('date_modified', ''),
+                'marked_at': datetime.now().isoformat(timespec='seconds'),
+            }
+
+        our_marks = self._load_marks()
+
+        try:
+            # 1. Пометить отозванные позиции
+            if now_marks:
+                result.marked_deleted = self.repository.mark_erp_deleted(list(now_marks.keys()))
+                logger.info(
+                    f"[ERP] Отзывов от 1С: {len(now_marks)}, помечено в прайсе: {result.marked_deleted}"
+                )
+
+            # 2. Вернуть позиции, которые 1С снова отдаёт как живые
+            live_codes = {(i.get('code') or '').strip().upper() for i in live_items}
+            to_restore = [code for code in our_marks if code.upper() in live_codes]
+            if to_restore:
+                result.restored = self.repository.restore_erp_positions(to_restore)
+
+            # 3. Обновить список своих меток
+            self._save_marks(now_marks)
+
+        except Exception as e:
+            logger.error(f"[ERP] Ошибка применения ленты отзывов: {e}", exc_info=True)
+            result.errors += 1
+            result.error_details.append(f"Ошибка применения ленты отзывов: {e}")
+
+    def _marks_file(self) -> Path:
+        return Path(settings.ERP_TOMBSTONE_FILE)
+
+    def _load_marks(self) -> dict:
+        """Метки отзывов, которые мы поставили сами (для точечного восстановления)."""
+        return load_marks(self._marks_file())
+
+    def _save_marks(self, marks: dict) -> None:
+        save_marks(self._marks_file(), marks)
+

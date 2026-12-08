@@ -536,6 +536,7 @@ async def _job_erp_sync(context) -> None:
             base_url=settings.ERP_BASE_URL,
             login=settings.ONE_C_LOGIN,
             password=settings.ONE_C_PASSWORD,
+            deleted_url=settings.ERP_DELETED_URL or None,
         )
         repository = SqlRepository(settings.DATABASE_URL)
         service = ErpSyncService(erp_client, repository)
@@ -543,10 +544,12 @@ async def _job_erp_sync(context) -> None:
         loop = asyncio.get_event_loop()
         result = await loop.run_in_executor(None, service.sync_from_erp)
 
-        logger.info("[FIX] ERP-синхронизация завершена: added=%s, updated=%s, skipped=%s",
-                    result.added, result.updated, result.skipped_existing)
+        logger.info("[FIX] ERP-синхронизация завершена: added=%s, updated=%s, skipped=%s, отозвано=%s, возвращено=%s",
+                    result.added, result.updated, result.skipped_existing,
+                    result.marked_deleted, result.restored)
 
-        has_changes = result.added > 0 or result.updated > 0
+        has_changes = (result.added > 0 or result.updated > 0
+                       or result.marked_deleted > 0 or result.restored > 0)
         logger.info("[FIX] Есть изменения: %s", has_changes)
 
         if not has_changes:
@@ -560,6 +563,10 @@ async def _job_erp_sync(context) -> None:
             f"🔗 Привязано: {result.updated}",
             f"⏭ Пропущено: {result.skipped_existing}",
         ]
+        if result.marked_deleted:
+            lines.append(f"🚫 Отозвано 1С (скрыто из прайса): {result.marked_deleted}")
+        if result.restored:
+            lines.append(f"♻️ Возвращено в прайс: {result.restored}")
         if result.errors:
             lines.append(f"❌ Ошибок: {result.errors}")
 

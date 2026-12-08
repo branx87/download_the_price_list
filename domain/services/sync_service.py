@@ -10,6 +10,8 @@ from domain.interfaces.downloader import IDownloader
 from domain.interfaces.parser import IParser
 from domain.interfaces.repository import IRepository
 from domain.services.report_service import ReportService
+from domain.services.erp_tombstone_store import load_marks
+from config.settings import settings
 
 
 logger = logging.getLogger(__name__)
@@ -307,6 +309,19 @@ class SyncService:
             reset_count = self.repository.reset_changed_status(vendor)
             if reset_count > 0:
                 logger.info(f"🔄 Сброшен статус для {reset_count} позиций")
+
+            # 7.1 Перепомечаем позиции, отозванные в 1С.
+            # Вендорский прайс-файл может вернуть позицию в прайс (update_items
+            # поднимает Status), а 1С её уже отозвал — без этого шага она
+            # всплыла бы обратно до следующей ERP-синхронизации.
+            try:
+                erp_marks = load_marks(settings.ERP_TOMBSTONE_FILE)
+                if erp_marks:
+                    re_marked = self.repository.mark_erp_deleted(list(erp_marks.keys()))
+                    if re_marked:
+                        logger.info("🚫 Перепомечено отозванных 1С: %d", re_marked)
+            except Exception as e:
+                logger.warning(f"⚠️ Не удалось перепометить отозванные 1С: {e}")
 
             # 8. Создаем Excel отчет
             if self.report_service and result.changes_count > 0:

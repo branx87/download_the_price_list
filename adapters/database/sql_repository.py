@@ -573,8 +573,87 @@ class SqlRepository(IRepository):
                     logger.info(f"[FIX] Восстановлено {count} позиций (disappeared → active) для {vendor}")
                 return count
 
+    # ========== отзывы номенклатуры из 1С ==========
+
+    def mark_erp_deleted(self, codes: List[str]) -> int:
+        """Пометить позиции как отозванные по кодам 1С (ArticlePC).
+
+        ERP присылает ленту отзывов: номенклатуру, которую больше нельзя
+        публиковать (помечена удалением, ## в наименовании, ДУБЛЬ). Такие
+        позиции скрываются из прайса тем же статусом, что и вендорские
+        «исчезнувшие»; вручную помеченные 'discontinued' не трогаем.
+        """
+        if not codes:
+            return 0
+
+        batch_size = 500
+        updated_count = 0
+
+        for i in range(0, len(codes), batch_size):
+            batch = codes[i:i + batch_size]
+            placeholders = ', '.join([f':code{j}' for j in range(len(batch))])
+            params = {f'code{j}': c for j, c in enumerate(batch)}
+            params['updated_at'] = datetime.now()
+
+            query = text(f"""
+                UPDATE Total_Price
+                SET Status = 'disappeared',
+                    Price = 0,
+                    PriceText = 'Снят с производства',
+                    updated_at = :updated_at
+                WHERE ArticlePC IN ({placeholders})
+                  AND (Status IS NULL OR Status <> 'discontinued')
+            """)
+
+            with self.SessionLocal() as session:
+                result = session.execute(query, params)
+                session.commit()
+                updated_count += result.rowcount
+
+        logger.info("[ERP] Помечено отозванных позиций: %d", updated_count)
+        return updated_count
+
+    def restore_erp_positions(self, codes: List[str]) -> int:
+        """Вернуть позиции, которые ERP снова считает живыми.
+
+        Возвращаются в активные только позиции из списка кодов (те, что
+        помечали по ленте отзывов) и только из 'disappeared' — вендорские
+        «исчезнувшие» не трогаем, их поднимает вендорский синхронизатор.
+        """
+        if not codes:
+            return 0
+
+        batch_size = 500
+        updated_count = 0
+
+        for i in range(0, len(codes), batch_size):
+            batch = codes[i:i + batch_size]
+            placeholders = ', '.join([f':code{j}' for j in range(len(batch))])
+            params = {f'code{j}': c for j, c in enumerate(batch)}
+            params['updated_at'] = datetime.now()
+
+            query = text(f"""
+                UPDATE Total_Price
+                SET Status = 'active',
+                    Price = 0,
+                    PriceText = 'Цена по запросу',
+                    updated_at = :updated_at
+                WHERE ArticlePC IN ({placeholders})
+                  AND Status = 'disappeared'
+            """)
+
+            with self.SessionLocal() as session:
+                result = session.execute(query, params)
+                session.commit()
+                updated_count += result.rowcount
+
+        if updated_count:
+            logger.info("[ERP] Возвращено в прайс позиций: %d", updated_count)
+        return updated_count
+
     def get_disappeared_articles(self, vendor: str) -> Set[str]:
         """Получить артикулы со статусом disappeared."""
+
         vendor_normalized = self.data_normalizer.normalize_vendor_name(vendor)
 
         with self.SessionLocal() as session:
