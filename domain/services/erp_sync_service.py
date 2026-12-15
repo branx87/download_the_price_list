@@ -170,6 +170,7 @@ class ErpSyncService:
             # Ключи нормализуем в uppercase — иначе vendor_norm (всегда upper) не найдёт
             # синоним с raw-ключом типа 'Овен' или 'КМ-профиль'
             synonyms_map = {}
+            raw_synonyms = {}
             if hasattr(self.repository, 'get_synonyms_cached'):
                 raw_synonyms = self.repository.get_synonyms_cached()
                 synonyms_map = {
@@ -249,14 +250,29 @@ class ErpSyncService:
 
                     # Разрешаем производителя через таблицу синонимов (напр.: КЭАЗ → KEAZ).
                     # synonyms_map содержит нормализованные ключи, поэтому ищем по manufacturer.
+                    # ВАЖНО: manufacturer_raw (имя из 1С) НЕ заменяем на canonical —
+                    # Vendor в БД должен остаться «как у нас» (Металлург), а не уехать
+                    # в имя VendorForFilter. Canonical нужен только для ПОИСКА.
                     canonical_raw = synonyms_map.get(manufacturer)
                     if canonical_raw:
                         canonical_norm = DataNormalizer.normalize_vendor_name(canonical_raw)
                         logger.debug(
                             f"[ERP] Синоним производителя: '{manufacturer_raw}' -> '{canonical_raw}'"
                         )
-                        manufacturer_raw = canonical_raw
                         manufacturer = canonical_norm
+                    # Имя вендора как в БД (через синонимы): НПЦ МЕТАЛЛУРГ ООО -> Металлург
+                    db_vendor_name = (
+                        self.repository.resolve_db_vendor_name(manufacturer_raw, raw_synonyms)
+                        if hasattr(self.repository, 'resolve_db_vendor_name')
+                        else manufacturer_raw
+                    )
+                    vendor_for_filter = (
+                        self.repository.resolve_vendor_for_filter(
+                            db_vendor_name, raw_synonyms, default='1C-ERP'
+                        )
+                        if hasattr(self.repository, 'resolve_vendor_for_filter')
+                        else (canonical_raw or manufacturer_raw)
+                    )
                     name = (item.get('name') or '').strip()
                     unit = (item.get('unit') or 'шт').strip()
 
@@ -281,11 +297,15 @@ class ErpSyncService:
                         db_row = article_pc_to_db_row.get(code_upper)
                         if db_row:
                             db_vendor, db_part_num, stored_article_pc = db_row
-                            needs_vendor_update = db_vendor != manufacturer_raw or db_part_num != article_raw
+                            # Вендор-синоним — не повод перезаписывать Vendor в БД:
+                            # 'Металлург' и 'НПЦ МЕТАЛЛУРГ ООО' для нас один вендор.
+                            # Имя меняем только если 1С прислала реально другого.
+                            same_vendor = _same_vendor(db_vendor, manufacturer_raw, synonyms_map)
+                            needs_vendor_update = (not same_vendor) or db_part_num != article_raw
                             needs_case_fix = stored_article_pc != code_raw
                             if needs_vendor_update or needs_case_fix:
                                 update_item = {
-                                    'vendor': manufacturer_raw,
+                                    'vendor': db_vendor if same_vendor else manufacturer_raw,
                                     'part_num': article_raw,
                                     'article_pc': stored_article_pc,  # WHERE ключ = реально хранимое
                                     'descr': name,
@@ -370,24 +390,26 @@ class ErpSyncService:
                         continue
 
                     # Шаг 3: Нигде не найден → INSERT
-                    # Сохраняем ОРИГИНАЛЬНЫЕ значения как есть (нормализация только для поиска)
+                    # Сохраняем ОРИГИНАЛЬНЫЕ значения как есть (нормализация только для поиска).
+                    # Vendor пишем тем именем, как вендор живёт в БД (через синонимы),
+                    # чтобы не плодить «НПЦ МЕТАЛЛУРГ ООО» рядом с «Металлург».
                     logger.debug(
-                        f"[FIX] INSERT: vendor={manufacturer_raw!r} part_num={article_raw!r} "
+                        f"[FIX] INSERT: vendor={db_vendor_name!r} part_num={article_raw!r} "
                         f"(norm: vendor={manufacturer!r} article={article!r}) article_pc={code_raw!r}"
                     )
                     to_insert.append({
-                        'vendor': manufacturer_raw,
+                        'vendor': db_vendor_name,
                         'part_num': article_raw,
                         'descr': name,
                         'units': unit,
                         'article_pc': code_raw,
-                        'vendor_for_filter': synonyms_map.get(manufacturer, '1C-ERP')
+                        'vendor_for_filter': vendor_for_filter
                     })
                     existing_article_pcs.add(code_upper)
-                    pair_to_db_vendors[(manufacturer, article)] = {(manufacturer_raw, article_raw, code_upper)}  # предотвращаем дубли в батче
+                    pair_to_db_vendors[(manufacturer, article)] = {(db_vendor_name, article_raw, code_upper)}  # предотвращаем дубли в батче
                     result.added += 1
                     result.added_details.append({
-                        'vendor': manufacturer_raw,
+                        'vendor': db_vendor_name,
                         'part_num': article_raw,
                         'article_pc': code_raw,
                         'name': name
