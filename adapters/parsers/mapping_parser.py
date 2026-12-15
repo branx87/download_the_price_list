@@ -261,4 +261,8 @@ class MappingParser:
                     return ''
             except (TypeError, ValueError):
                 pass
+            # Excel отдаёт числа как float (82080010.0) — без этого артикул
+            # не совпадёт с БД, где хранится '82080010'.
+            if val.is_integer():
+                return str(int(val))
         return str(val).strip()

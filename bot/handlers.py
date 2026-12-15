@@ -1514,6 +1514,16 @@ async def _handle_mapping_add_callback(query, context: ContextTypes.DEFAULT_TYPE
     # decision == 'yes': добавляем все позиции одним батчем.
     def _do_add():
         repository = SqlRepository(settings.DATABASE_URL)
+        synonyms_map = repository.get_synonyms_map()
+        # Производитель из файла приводится к «родному» имени вендора в БД
+        # (учитывая синонимы: НПЦ МЕТАЛЛУРГ ООО -> Металлург), чтобы не
+        # плодить нового производителя.
+        resolved_items = []
+        for item in not_found:
+            db_vendor = SqlRepository.resolve_db_vendor_name(
+                item['manufacturer'], synonyms_map
+            )
+            resolved_items.append({**item, 'manufacturer': db_vendor})
         price_items = [
             PriceItem(
                 vendor=item['manufacturer'],
@@ -1524,12 +1534,12 @@ async def _handle_mapping_add_callback(query, context: ContextTypes.DEFAULT_TYPE
                 storage='',
                 code_1c=item['code'],
             )
-            for item in not_found
+            for item in resolved_items
         ]
-        added = repository.add_items(price_items)
-        return added, len(price_items)
+        added = repository.add_items(price_items, synonyms_map=synonyms_map)
+        return added, len(price_items), resolved_items
 
-    added, total = await asyncio.get_event_loop().run_in_executor(None, _do_add)
+    added, total, resolved_items = await asyncio.get_event_loop().run_in_executor(None, _do_add)
 
     lines = [
         "✅ <b>Добавление завершено!</b>\n",
@@ -1538,7 +1548,7 @@ async def _handle_mapping_add_callback(query, context: ContextTypes.DEFAULT_TYPE
         "",
         "Первые позиции:",
     ]
-    for nf in not_found[:5]:
+    for nf in resolved_items[:5]:
         lines.append(f"  • {nf['manufacturer']} | {nf['article']} → {nf['code']}")
     if total > 5:
         lines.append(f"  ... и ещё {total - 5}")

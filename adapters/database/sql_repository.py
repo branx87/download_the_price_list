@@ -301,8 +301,8 @@ class SqlRepository(IRepository):
 
         query = text("""
             INSERT INTO Total_Price
-            (Vendor, Part_Num, Descr, Price, Units, Storage, VendorForFilter, PriceText, Status, updated_at)
-            VALUES (:vendor, :article, :descr, :price, :units, :storage, :vendor_for_filter, :price_text, 'new', :updated_at)
+            (Vendor, Part_Num, Descr, Price, Units, Storage, VendorForFilter, PriceText, ArticlePC, Status, updated_at)
+            VALUES (:vendor, :article, :descr, :price, :units, :storage, :vendor_for_filter, :price_text, :article_pc, 'new', :updated_at)
         """)
 
         current_time = datetime.now()
@@ -318,6 +318,7 @@ class SqlRepository(IRepository):
                     self._safe_str(item.vendor), synonyms_map
                 ),
                 "price_text": 'Цена по запросу' if float(item.price) == 0 else None,
+                "article_pc": self._safe_str(getattr(item, 'code_1c', '') or ''),
                 "updated_at": current_time
             }
             for item in items
@@ -1602,6 +1603,33 @@ class SqlRepository(IRepository):
         if vendor in synonyms_map:
             return synonyms_map[vendor]
         return default if default is not None else vendor
+
+    @staticmethod
+    def resolve_db_vendor_name(manufacturer: str, synonyms_map: dict = None) -> str:
+        """Имя Vendor для записи в БД: производитель из файла приводится к
+        «родному» имени вендора (как уже хранится в Total_Price).
+
+        Синоним Vendor -> VendorForFilter (напр. Металлург -> НПЦ МЕТАЛЛУРГ ООО):
+        - пришёл alias ('Металлург') — оставляем его (в исходном написании);
+        - пришёл canonical ('НПЦ МЕТАЛЛУРГ ООО') — возвращаем alias ('Металлург'),
+          чтобы не плодить нового производителя.
+        """
+        if not manufacturer:
+            return manufacturer
+        synonyms_map = synonyms_map or {}
+        m_norm = DataNormalizer.normalize_vendor_name(manufacturer)
+
+        # manufacturer уже alias — возвращаем его исходное написание из таблицы
+        for alias in synonyms_map:
+            if DataNormalizer.normalize_vendor_name(alias) == m_norm:
+                return alias
+
+        # manufacturer — canonical (VendorForFilter): берём alias
+        aliases = sorted(
+            alias for alias, canon in synonyms_map.items()
+            if DataNormalizer.normalize_vendor_name(canon or '') == m_norm
+        )
+        return aliases[0] if aliases else manufacturer
 
     # ========== Duplicates ==========
 
