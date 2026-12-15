@@ -1228,6 +1228,9 @@ class SqlRepository(IRepository):
         Batch UPDATE ArticlePC по маппингу артикул+производитель -> код 1С.
 
         Оптимизировано: загружает все Vendor+Part_Num в память, ищет без запросов к БД.
+        Производитель сверяется через VendorSynonyms (как в ERP-sync): файл может
+        прийти под canonical-именем («НПЦ МЕТАЛЛУРГ ООО»), а в БД вендор лежать
+        под синонимом («Металлург») — и наоборот.
 
         items: list of {article, manufacturer, code}
 
@@ -1241,26 +1244,49 @@ class SqlRepository(IRepository):
         start_time = time.time()
         current_time = datetime.now()
 
+        # Синонимы: нормализованный alias -> нормализованный canonical (VendorForFilter)
+        synonyms_map = {
+            DataNormalizer.normalize_vendor_name(k): DataNormalizer.normalize_vendor_name(v)
+            for k, v in self.get_synonyms_map().items()
+            if k and v
+        }
+
         # 1. Загружаем все Vendor+Part_Num+ArticlePC из БД в память
         logger.info("[MAPPING] Загрузка данных из БД...")
         with self.SessionLocal() as session:
             result = session.execute(text(
                 "SELECT Vendor, Part_Num, ArticlePC FROM Total_Price"
             ))
-            # Строим lookup: (norm_vendor, norm_part_num) -> (vendor_raw, part_num_raw, article_pc_raw)
-            db_lookup = {}
+            # Строим lookup: (norm_vendor, norm_part_num) -> {(vendor_raw, part_num_raw): article_pc_raw}
+            # Под одним ключом может лежать несколько строк: вендор-синоним и canonical
+            # — обе должны обновляться от одного артикула из маппинга.
+            db_lookup: dict = {}
+            synonyms_resolved = 0
             for row in result:
                 vendor_raw, part_num_raw, article_pc_raw = row
                 vendor_norm = DataNormalizer.normalize_vendor_name(vendor_raw or '')
                 part_num_norm = DataNormalizer.normalize_article(part_num_raw or '')
-                if vendor_norm and part_num_norm:
-                    key = (vendor_norm, part_num_norm)
-                    db_lookup[key] = (vendor_raw, part_num_raw, (article_pc_raw or '').strip())
-            logger.info(f"[MAPPING] Загружено {len(db_lookup)} записей из БД за {time.time() - start_time:.1f}с")
+                if not vendor_norm or not part_num_norm:
+                    continue
+                record_key = (vendor_raw, part_num_raw)
+                article_pc = (article_pc_raw or '').strip()
+                db_lookup.setdefault((vendor_norm, part_num_norm), {})[record_key] = article_pc
+                # Ключ по canonical-имени синонима: маппинг может прийти под VendorForFilter,
+                # а в БД храниться под именем-синонимом (напр. 'Металлург' <-> 'НПЦ МЕТАЛЛУРГ ООО')
+                canon_norm = synonyms_map.get(vendor_norm)
+                if canon_norm and canon_norm != vendor_norm:
+                    db_lookup.setdefault((canon_norm, part_num_norm), {})[record_key] = article_pc
+                    synonyms_resolved += 1
+            logger.info(
+                f"[MAPPING] Загружено {len(db_lookup)} ключей из БД за {time.time() - start_time:.1f}с"
+                + (f" (+{synonyms_resolved} через синонимы)" if synonyms_resolved else "")
+            )
 
         # 2. Ищем совпадения и собираем UPDATE
         to_update = []
         not_found = []
+        seen_updates = set()
+        found_via_synonym = 0
         for item in items:
             article_norm = DataNormalizer.normalize_article(item['article'])
             manufacturer_norm = DataNormalizer.normalize_vendor_name(item['manufacturer'])
@@ -1269,24 +1295,34 @@ class SqlRepository(IRepository):
             if not article_norm or not manufacturer_norm or not code:
                 continue
 
-            key = (manufacturer_norm, article_norm)
-            if key not in db_lookup:
+            # Производитель из файла может быть именем-синонимом или canonical-именем
+            canon_norm = synonyms_map.get(manufacturer_norm)
+            search_norm = canon_norm if canon_norm else manufacturer_norm
+
+            matches = db_lookup.get((search_norm, article_norm))
+            if not matches:
                 not_found.append(item)
                 continue
 
-            db_vendor, db_part_num, db_article_pc = db_lookup[key]
-            if db_article_pc == code:
-                continue
+            if search_norm != manufacturer_norm:
+                found_via_synonym += 1
 
-            to_update.append({
-                'code': code,
-                'vendor': db_vendor,
-                'part_num': db_part_num,
-                'updated_at': current_time,
-            })
-            # Обновляем кэш чтобы не обновлять дважды
-            db_lookup[key] = (db_vendor, db_part_num, code)
+            for record_key, db_article_pc in matches.items():
+                if db_article_pc == code or record_key in seen_updates:
+                    continue
+                seen_updates.add(record_key)
+                db_vendor, db_part_num = record_key
+                to_update.append({
+                    'code': code,
+                    'vendor': db_vendor,
+                    'part_num': db_part_num,
+                    'updated_at': current_time,
+                })
+                # Обновляем кэш чтобы не обновлять дважды
+                matches[record_key] = code
 
+        if found_via_synonym:
+            logger.info(f"[MAPPING] Найдено через синонимы вендора: {found_via_synonym}")
         logger.info(f"[MAPPING] Поиск завершён: совпадений={len(to_update)}, не_найдено={len(not_found)}, время={time.time() - start_time:.1f}с")
 
         # 3. Bulk UPDATE через temp table
@@ -1308,8 +1344,9 @@ class SqlRepository(IRepository):
                     session.execute(text("""
                         UPDATE Total_Price
                         SET ArticlePC = tmp.code, updated_at = tmp.updated_at
-                        FROM Total_Price tp
-                        JOIN tmp_mapping_update tmp ON tp.Vendor = tmp.vendor AND tp.Part_Num = tmp.part_num
+                        FROM tmp_mapping_update tmp
+                        WHERE Total_Price.Vendor = tmp.vendor
+                          AND Total_Price.Part_Num = tmp.part_num
                     """))
                 else:
                     session.execute(text(
