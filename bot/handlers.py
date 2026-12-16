@@ -1986,18 +1986,38 @@ async def _nsi_add_callback(query, context: ContextTypes.DEFAULT_TYPE, result_id
 
 # ─── Загрузка прайса через файл ───────────────────────────────────────────────
 
-# Карта ключевых слов в имени файла → имя вендора в реестре
+# Карта ключевых слов в имени файла → имя вендора в реестре.
+# Порядок важен: более специфичные ключи должны стоять раньше.
 _FILENAME_VENDOR_MAP = {
     'akel':  'AKEL',
     'shina': 'ШИНА',
     'меко':  'МЕКО',
+    'meko':  'МЕКО',
     'ао сэ': 'SE',
     'sahat': 'SELECTRIC',
-    'generic': 'GENERIC',  # универсальный парсер: ищет колонки по алиасам
+    # Вендоры с ежедневной автосинхронизацией: ручная загрузка файла через
+    # бота обязана идти в их штатный парсер из реестра, а не в GENERIC.
+    # (Раньше ключей здесь не было — Price-list-CHINT_*.xlsx падал в GENERIC
+    #  и создавал дубли под Vendor='GENERIC'.)
+    'chint': 'CHINT',
+    'keaz':  'KEAZ',
+    'овен':  'ОВЕН',
+    'owen':  'ОВЕН',
+    'ekf':   'EKF',
+    'iek':   'IEK',
+    'dkc':   'DKC',
+    # Явное указание универсального парсера в имени файла.
+    'generic': 'GENERIC',
 }
 
 # Вендоры, которые принимают файл через бота (используется в подсказке)
-_UPLOAD_VENDORS = list(_FILENAME_VENDOR_MAP.values())
+_UPLOAD_VENDORS = list(dict.fromkeys(_FILENAME_VENDOR_MAP.values()))
+
+# Имена вендоров из реестра для второго прохода поиска по имени файла —
+# на случай вендора, для которого ещё не заведено ключевое слово.
+_FILENAME_VENDOR_NAMES = (
+    'CHINT', 'KEAZ', 'ОВЕН', 'EKF', 'IEK', 'DKC', 'AKEL', 'МЕКО',
+)
 
 _MAX_UPLOAD_SIZE = 20 * 1024 * 1024  # 20 MB — ограничение Telegram Bot API
 
@@ -2005,8 +2025,12 @@ _MAX_UPLOAD_SIZE = 20 * 1024 * 1024  # 20 MB — ограничение Telegram
 def detect_vendor_from_filename(filename: str) -> str:
     """Определяет вендора по ключевым словам в имени файла.
 
-    Если ни одно ключевое слово не нашлось — возвращает 'GENERIC'.
-    Это безопасный фолбэк: generic-парсер сам упадёт, если в файле
+    1. Ищет ключевые слова из _FILENAME_VENDOR_MAP.
+    2. Если не нашлось — ищет имя вендора из реестра как подстроку
+       ('Price-list-CHINT_...', 'прайс ОВЕН ...').
+    3. Если и это не помогло — возвращает 'GENERIC'.
+
+    Фолбэк GENERIC безопасен: generic-парсер сам упадёт, если в файле
     не окажется обязательных колонок (article + price), и пользователь
     увидит понятную ошибку.
     """
@@ -2014,6 +2038,9 @@ def detect_vendor_from_filename(filename: str) -> str:
     for keyword, vendor in _FILENAME_VENDOR_MAP.items():
         if keyword in lower:
             return vendor
+    for vendor_name in _FILENAME_VENDOR_NAMES:
+        if vendor_name.lower() in lower:
+            return vendor_name
     return 'GENERIC'
 
 
@@ -2119,7 +2146,19 @@ async def upload_price_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     # 3) Определяем вендора по имени файла (с фолбэком на GENERIC).
     vendor = detect_vendor_from_filename(filename)
 
-    await update.message.reply_text(f"📥 Получен файл <b>{filename}</b>\nВендор: <b>{vendor}</b>\nНачинаю синхронизацию...", parse_mode='HTML')
+    header_lines = [
+        f"📥 Получен файл <b>{filename}</b>",
+        f"Вендор: <b>{vendor}</b>",
+    ]
+    if vendor == 'GENERIC':
+        header_lines.append(
+            "⚠️ Вендор по имени файла не распознан — обрабатываю универсальным парсером.\n"
+            "Позиции будут записаны под Vendor=<b>GENERIC</b>.\n"
+            "Если это штатный вендор (CHINT, KEAZ, IEK…), переименуйте файл "
+            "так, чтобы имя вендора было в названии."
+        )
+    header_lines.append("Начинаю синхронизацию...")
+    await update.message.reply_text("\n".join(header_lines), parse_mode='HTML')
 
     try:
         # Специальный путь для ШИНА
