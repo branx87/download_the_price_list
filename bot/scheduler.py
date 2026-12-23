@@ -538,6 +538,7 @@ async def _job_erp_sync(context) -> None:
             login=settings.ONE_C_LOGIN,
             password=settings.ONE_C_PASSWORD,
             deleted_url=settings.ERP_DELETED_URL or None,
+            characteristics_url=settings.ERP_CHARACTERISTICS_URL or None,
         )
         repository = SqlRepository(settings.DATABASE_URL)
         qdrant = QdrantNomenclature(settings.QDRANT_URL, settings.QDRANT_COLLECTION)
@@ -552,7 +553,9 @@ async def _job_erp_sync(context) -> None:
 
         has_changes = (result.added > 0 or result.updated > 0
                        or result.deleted_from_pricelist > 0
-                       or result.rebound > 0)
+                       or result.rebound > 0
+                       or result.char_added > 0 or result.char_reactivated > 0
+                       or result.char_deactivated > 0)
         logger.info("[FIX] Есть изменения: %s", has_changes)
 
         if not has_changes:
@@ -570,6 +573,11 @@ async def _job_erp_sync(context) -> None:
             lines.append(f"🚫 Удалено из прайса (мусор из 1С): {result.deleted_from_pricelist}")
         if result.rebound:
             lines.append(f"♻️ Перепривязано на живой код 1С: {result.rebound}")
+        if result.char_added or result.char_reactivated or result.char_deactivated:
+            lines.append(
+                f"🧬 Характеристики: +{result.char_added + result.char_reactivated}, "
+                f"скрыто {result.char_deactivated}"
+            )
         if result.errors:
             lines.append(f"❌ Ошибок: {result.errors}")
 

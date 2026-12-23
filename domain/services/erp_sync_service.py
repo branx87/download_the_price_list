@@ -29,6 +29,39 @@ def _clean_marker(text: str) -> str:
     cleaned = (text or '').replace('##', ' ')
     cleaned = re.sub(r'(?i)не\s+использовать\w*', ' ', cleaned)
     return re.sub(r'\s+', ' ', cleaned).strip(' -;,.')
+
+
+def _clean_char_values(values) -> List[str]:
+    """Чистит список характеристик из 1С.
+
+    В выгрузке встречается мусор: "." (пустое значение справочника),
+    "## 5x0,8x13" (пометка «не использовать»). Такие значения выбрасываем,
+    остальные обрезаем по краям, режем до длины колонки и убираем дубли
+    без учёта регистра. Порядок 1С сохраняем (он же SortOrder в БД).
+    """
+    if not isinstance(values, (list, tuple)):
+        return []
+    out: List[str] = []
+    seen = set()
+    for raw in values:
+        value = str(raw or '').replace('\xa0', ' ').strip()
+        if not value:
+            continue
+        low = value.lower()
+        if '##' in value or 'не использовать' in low or 'дубль' in low:
+            continue
+        # значение из одних пробелов/знаков препинания ('.', '-', '/') — мусор
+        if not re.sub(r'[\s.,;:\-–—/_]+', '', value):
+            continue
+        value = value[:255]
+        key = value.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(value)
+    return out
+
+
 def _same_vendor(a: str, b: str, synonyms_map: dict = None) -> bool:
     """Один ли это вендор (с учётом синонимов ИЭК / IEK и т.п.).
 
@@ -441,6 +474,9 @@ class ErpSyncService:
                 logger.info(f"Обновление vendor/part_num до raw значений для {len(to_update_raw_values)} позиций...")
                 self.repository.bulk_update_raw_values(to_update_raw_values)
 
+            # 9b. Характеристики номенклатуры: общие наборы + индивидуальные
+            self._sync_characteristics(result, unique_items)
+
             # 10. Лента отзывов: позиции, которые 1С больше не отдаёт
             self._apply_erp_tombstones(result, unique_items, synonyms_map)
 
@@ -488,6 +524,101 @@ class ErpSyncService:
                 seen_codes.add(code)
 
         return unique_items, duplicate_codes
+
+    # ── Характеристики номенклатуры ─────────────────────────────────────────
+
+    def _sync_characteristics(self, result: ErpSyncResult, items: List[dict]) -> None:
+        """Синхронизирует характеристики номенклатуры и их актуальность.
+
+        Два вида характеристик в 1С:
+          * общие — отдельный эндпоинт отдаёт словарь
+            { "<GUID вида номенклатуры>": {"name": "...", "characteristics": [...]} };
+            позиция ссылается на набор через Total_Price.CharSetId (GUID);
+          * индивидуальные — в самой позиции:
+            characteristics_mode = "individual", characteristics = ["...", ...]
+            (храним строками по ArticlePC = code).
+
+        Актуальность: каждая синхронизация сверяет полный список —
+        новые значения добавляются, пропавшие скрываются (IsActive=0).
+        Если эндпоинт общих характеристик недоступен (None) — общие строки
+        и ссылки CharSetId не трогаем, чтобы не скрыть всё из-за сбоя.
+        """
+        try:
+            general_raw = None
+            try:
+                general_raw = self.erp_client.fetch_general_characteristics()
+            except Exception as e:
+                logger.error(f"[ERP] Не удалось получить общие характеристики: {e}", exc_info=True)
+                result.errors += 1
+                result.error_details.append(f"Ошибка эндпоинта общих характеристик: {e}")
+
+            general_sets = None
+            name_to_guid = {}
+            if general_raw is not None:
+                general_sets = {}
+                for guid, entry in general_raw.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    set_id = str(guid).strip()
+                    if not set_id:
+                        continue
+                    names = _clean_char_values(entry.get('characteristics'))
+                    general_sets[set_id] = names
+                    set_name = (entry.get('name') or '').strip()
+                    if not set_name:
+                        continue
+                    key = set_name.casefold()
+                    if key in name_to_guid and name_to_guid[key] != set_id:
+                        logger.warning(
+                            "[ERP] Вид номенклатуры '%s' указан в двух наборах общих "
+                            "характеристик (%s и %s) — берём первый",
+                            set_name, name_to_guid[key], set_id,
+                        )
+                        continue
+                    name_to_guid[key] = set_id
+
+            individual = {}
+            charset_assign = {}
+            processed_codes = set()
+            for item in items:
+                code = (item.get('code') or '').strip()
+                if not code:
+                    continue
+                processed_codes.add(code)
+                mode = (item.get('characteristics_mode') or '').strip().lower()
+                raw_chars = item.get('characteristics')
+                chars = _clean_char_values(raw_chars) if isinstance(raw_chars, list) else []
+                if mode == 'individual' or (mode != 'general' and chars):
+                    individual[code] = chars
+                    charset_assign[code] = None
+                elif general_sets is not None:
+                    # общие: ссылка на набор по имени вида номенклатуры
+                    item_type = (item.get('item_type') or '').strip().casefold()
+                    charset_assign[code] = name_to_guid.get(item_type)
+
+            counts = self.repository.sync_erp_characteristics(
+                general_sets=general_sets,
+                individual=individual,
+                processed_codes=processed_codes,
+                charset_assign=charset_assign,
+            )
+            result.char_general_sets = counts.get('sets', 0)
+            result.char_individual_items = counts.get('individual_items', 0)
+            result.char_added += counts.get('added', 0)
+            result.char_reactivated += counts.get('reactivated', 0)
+            result.char_deactivated += counts.get('deactivated', 0)
+
+            if result.char_added or result.char_reactivated or result.char_deactivated:
+                logger.info(
+                    "[ERP] Характеристики изменились: добавлено=%d, возвращено=%d, скрыто=%d "
+                    "(наборов=%d, индивид.позиций=%d)",
+                    result.char_added, result.char_reactivated, result.char_deactivated,
+                    result.char_general_sets, result.char_individual_items,
+                )
+        except Exception as e:
+            logger.error(f"[ERP] Ошибка синхронизации характеристик: {e}", exc_info=True)
+            result.errors += 1
+            result.error_details.append(f"Ошибка синхронизации характеристик: {e}")
 
     # ── Лента отзывов (позиции, которые 1С перестал отдавать) ──────────────
 
@@ -594,6 +725,14 @@ class ErpSyncService:
                         meta['rebind_to'] = new_code
                         meta['vendor'] = vendor
                         meta['part_num'] = part_num
+                        try:
+                            self.repository.rebind_characteristics(code, new_code)
+                        except Exception as e:
+                            logger.error(
+                                "[ERP] Не удалось перенести характеристики %s -> %s: %s",
+                                code, new_code, e,
+                            )
+                            result.errors += 1
                     continue
 
                 # Другого кода нет — позиция действительно мусор.
@@ -607,6 +746,12 @@ class ErpSyncService:
             logger.info(
                 "[ERP] Мусор из 1С: удалено из прайса: %d", result.deleted_from_pricelist
             )
+            try:
+                purged = self.repository.purge_orphan_characteristics()
+                if purged:
+                    logger.info("[ERP] Удалены сиротские характеристики: %d", purged)
+            except Exception as e:
+                logger.error("[ERP] Ошибка очистки сиротских характеристик: %s", e)
         if rebound:
             logger.info("[ERP] Перепривязано на живой код 1С: %d", rebound)
 

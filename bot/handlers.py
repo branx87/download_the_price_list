@@ -550,6 +550,7 @@ async def _run_erp_sync(chat_id: int, message_id: int, context: ContextTypes.DEF
             login=settings.ONE_C_LOGIN,
             password=settings.ONE_C_PASSWORD,
             deleted_url=settings.ERP_DELETED_URL or None,
+            characteristics_url=settings.ERP_CHARACTERISTICS_URL or None,
         )
         repository = SqlRepository(settings.DATABASE_URL)
         qdrant = QdrantNomenclature(settings.QDRANT_URL, settings.QDRANT_COLLECTION)
@@ -576,6 +577,11 @@ async def _run_erp_sync(chat_id: int, message_id: int, context: ContextTypes.DEF
             report_lines.append(f"🚫 Удалено из прайса (мусор из 1С): {result.deleted_from_pricelist}")
         if result.rebound:
             report_lines.append(f"♻️ Перепривязано на живой код 1С: {result.rebound}")
+        if result.char_added or result.char_reactivated or result.char_deactivated:
+            report_lines.append(
+                f"🧬 Характеристики: +{result.char_added + result.char_reactivated}, "
+                f"скрыто {result.char_deactivated}"
+            )
 
         if result.skipped_duplicates > 0:
             report_lines.append(f"\n⚠️ Дубликатов кодов: {result.skipped_duplicates}")

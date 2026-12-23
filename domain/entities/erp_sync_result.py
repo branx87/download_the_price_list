@@ -20,6 +20,13 @@ class ErpSyncResult:
     deleted_from_pricelist: int = 0
     rebound: int = 0
 
+    # Характеристики 1С: общие наборы (виды номенклатуры) и индивидуальные позиции
+    char_general_sets: int = 0
+    char_individual_items: int = 0
+    char_added: int = 0
+    char_reactivated: int = 0
+    char_deactivated: int = 0
+
     # Детали для отчёта: что именно добавлено/привязано
     added_details: List[Dict[str, str]] = field(default_factory=list)
     linked_details: List[Dict[str, str]] = field(default_factory=list)

@@ -30,6 +30,7 @@ class SqlRepository(IRepository):
                 self._apply_sqlite_pragmas()
             self._ensure_indexes()
             self._ensure_selectric_tables()
+            self._ensure_erp_characteristics_schema()
             SqlRepository._schema_initialized = True
 
     def _apply_sqlite_pragmas(self):
@@ -154,6 +155,309 @@ class SqlRepository(IRepository):
                 logger.info("[SELECTRIC] таблицы проверены/созданы")
         except Exception as e:
             logger.warning("[SELECTRIC] Ошибка _ensure_selectric_tables: %s", e)
+
+    def _ensure_erp_characteristics_schema(self):
+        """Создаёт Total_Price.CharSetId и таблицу ERP_Characteristic, если их нет.
+
+        Идемпотентно; ручной скрипт для SSMS — sql/ERP_Characteristic.sql
+        (в папке надстройки VBA).
+        """
+        try:
+            with self.SessionLocal() as session:
+                if self.is_sqlite:
+                    cols = [r[1] for r in session.execute(
+                        text("PRAGMA table_info(Total_Price)")
+                    ).fetchall()]
+                    if cols and 'CharSetId' not in cols:
+                        session.execute(text(
+                            "ALTER TABLE Total_Price ADD COLUMN CharSetId TEXT NULL"
+                        ))
+                    session.execute(text("""
+                        CREATE TABLE IF NOT EXISTS ERP_Characteristic (
+                            Id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                            ArticlePC TEXT NULL,
+                            SetId     TEXT NULL,
+                            CharName  TEXT NOT NULL,
+                            Labor     REAL NULL,
+                            Labor_PNR REAL NULL,
+                            SortOrder INTEGER NOT NULL DEFAULT 0,
+                            IsActive  INTEGER NOT NULL DEFAULT 1,
+                            UpdatedAt TEXT NOT NULL,
+                            CHECK ((ArticlePC IS NOT NULL AND SetId IS NULL)
+                                OR (ArticlePC IS NULL AND SetId IS NOT NULL))
+                        )
+                    """))
+                    session.execute(text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS UX_ERP_Characteristic_Article "
+                        "ON ERP_Characteristic (ArticlePC, CharName) "
+                        "WHERE ArticlePC IS NOT NULL"
+                    ))
+                    session.execute(text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS UX_ERP_Characteristic_Set "
+                        "ON ERP_Characteristic (SetId, CharName) WHERE SetId IS NOT NULL"
+                    ))
+                else:
+                    has_col = session.execute(
+                        text("SELECT COL_LENGTH('dbo.Total_Price', 'CharSetId')")
+                    ).scalar()
+                    if not has_col:
+                        session.execute(text(
+                            "ALTER TABLE dbo.Total_Price ADD CharSetId NVARCHAR(64) NULL"
+                        ))
+                    exists = session.execute(
+                        text("SELECT OBJECT_ID('dbo.ERP_Characteristic', 'U')")
+                    ).scalar()
+                    if not exists:
+                        session.execute(text("""
+                            CREATE TABLE dbo.ERP_Characteristic (
+                                Id        INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ERP_Characteristic PRIMARY KEY,
+                                ArticlePC NVARCHAR(64)  NULL,
+                                SetId     NVARCHAR(64)  NULL,
+                                CharName  NVARCHAR(255) NOT NULL,
+                                Labor     DECIMAL(18,3) NULL,
+                                Labor_PNR DECIMAL(18,3) NULL,
+                                SortOrder INT NOT NULL CONSTRAINT DF_ERP_Characteristic_Sort DEFAULT (0),
+                                IsActive  BIT NOT NULL CONSTRAINT DF_ERP_Characteristic_Active DEFAULT (1),
+                                UpdatedAt DATETIME2 NOT NULL CONSTRAINT DF_ERP_Characteristic_Updated DEFAULT (SYSDATETIME()),
+                                CONSTRAINT CK_ERP_Characteristic_Scope CHECK (
+                                    (ArticlePC IS NOT NULL AND SetId IS NULL) OR
+                                    (ArticlePC IS NULL AND SetId IS NOT NULL))
+                            )
+                        """))
+                    for idx_name, ddl in (
+                        ('UX_ERP_Characteristic_Article',
+                         "CREATE UNIQUE INDEX UX_ERP_Characteristic_Article "
+                         "ON dbo.ERP_Characteristic (ArticlePC, CharName) "
+                         "WHERE ArticlePC IS NOT NULL"),
+                        ('UX_ERP_Characteristic_Set',
+                         "CREATE UNIQUE INDEX UX_ERP_Characteristic_Set "
+                         "ON dbo.ERP_Characteristic (SetId, CharName) "
+                         "WHERE SetId IS NOT NULL"),
+                    ):
+                        found = session.execute(text(
+                            "SELECT 1 FROM sys.indexes WHERE name = :n "
+                            "AND object_id = OBJECT_ID('dbo.ERP_Characteristic')"
+                        ), {'n': idx_name}).fetchone()
+                        if not found:
+                            session.execute(text(ddl))
+                session.commit()
+                logger.info("[ERP] Схема характеристик проверена/создана (ERP_Characteristic)")
+        except Exception as e:
+            logger.error("[ERP] Ошибка создания схемы ERP_Characteristic: %s", e)
+
+    def sync_erp_characteristics(self, general_sets=None, individual=None,
+                                 processed_codes=None, charset_assign=None) -> dict:
+        """Синхронизирует характеристики 1С и их актуальность.
+
+        general_sets    — {SetId: [CharName, ...]} — полный снимок общих
+                          характеристик (None — эндпоинт не получен, общие
+                          строки не трогаем).
+        individual      — {ArticlePC: [CharName, ...]} — индивидуальные
+                          характеристики позиций текущей выгрузки.
+        processed_codes — коды позиций текущей выгрузки: если у кода больше нет
+                          индивидуальных характеристик (нет в individual),
+                          его старые строки скрываются (IsActive=0).
+        charset_assign  — {ArticlePC: SetId | None} — что записать в
+                          Total_Price.CharSetId (None — снять ссылку).
+
+        Строки не удаляются, а скрываются (IsActive=0): если характеристика
+        вернётся в 1С — она снова станет активной со своим Labor.
+        """
+        counts = {
+            'added': 0, 'reactivated': 0, 'deactivated': 0,
+            'sets': len(general_sets) if general_sets else 0,
+            'individual_items': len(individual) if individual else 0,
+            'links_updated': 0,
+        }
+        individual = individual or {}
+        processed_cf = {
+            str(c).strip().casefold() for c in (processed_codes or ()) if str(c).strip()
+        }
+        charset_assign = {
+            str(k).strip(): v for k, v in (charset_assign or {}).items() if str(k).strip()
+        }
+        now = datetime.now()
+
+        # Входящие строки: key = (kind, scope_cf, name_cf)
+        incoming = {}
+        if general_sets is not None:
+            for set_id, names in general_sets.items():
+                sid = str(set_id).strip()
+                if not sid:
+                    continue
+                for sort_order, name in enumerate(names or []):
+                    name = str(name).strip()
+                    if not name:
+                        continue
+                    key = ('G', sid.casefold(), name.casefold())
+                    incoming.setdefault(key, ('G', sid, name, sort_order))
+        for code, names in individual.items():
+            code = str(code).strip()
+            if not code:
+                continue
+            for sort_order, name in enumerate(names or []):
+                name = str(name).strip()
+                if not name:
+                    continue
+                key = ('I', code.casefold(), name.casefold())
+                incoming.setdefault(key, ('I', code, name, sort_order))
+
+        with self.SessionLocal() as session:
+            rows = session.execute(text(
+                "SELECT Id, ArticlePC, SetId, CharName, IsActive, SortOrder "
+                "FROM ERP_Characteristic"
+            )).fetchall()
+
+            existing = {}
+            for rid, apc, set_id, name, active, sort_order in rows:
+                if apc is not None:
+                    key = ('I', str(apc).strip().casefold(), str(name).strip().casefold())
+                elif set_id is not None:
+                    key = ('G', str(set_id).strip().casefold(), str(name).strip().casefold())
+                else:
+                    continue
+                existing.setdefault(key, (rid, bool(active), sort_order or 0))
+
+            to_insert = []
+            to_activate = []
+            to_deactivate = []
+
+            for key, (kind, scope, name, sort_order) in incoming.items():
+                row = existing.get(key)
+                if row is None:
+                    to_insert.append({
+                        'ArticlePC': scope if kind == 'I' else None,
+                        'SetId': scope if kind == 'G' else None,
+                        'CharName': name,
+                        'SortOrder': sort_order,
+                        'UpdatedAt': now,
+                    })
+                else:
+                    rid, active, old_sort = row
+                    if not active or old_sort != sort_order:
+                        if not active:
+                            counts['reactivated'] += 1
+                        to_activate.append({'id': rid, 'so': sort_order, 'now': now})
+
+            for key, (rid, active, _sort) in existing.items():
+                if key in incoming or not active:
+                    continue
+                kind, scope_cf, _name_cf = key
+                if kind == 'I':
+                    # скрываем только у позиций, которые пришли в текущей выгрузке
+                    if scope_cf in processed_cf:
+                        to_deactivate.append({'id': rid, 'now': now})
+                elif general_sets is not None:
+                    # общие — полный снимок: чего нет в эндпоинте, то скрываем
+                    to_deactivate.append({'id': rid, 'now': now})
+
+            if to_insert:
+                insert_sql = text(
+                    "INSERT INTO ERP_Characteristic "
+                    "(ArticlePC, SetId, CharName, SortOrder, IsActive, UpdatedAt) "
+                    "VALUES (:ArticlePC, :SetId, :CharName, :SortOrder, 1, :UpdatedAt)"
+                )
+                for i in range(0, len(to_insert), 500):
+                    session.execute(insert_sql, to_insert[i:i + 500])
+                counts['added'] = len(to_insert)
+
+            if to_activate:
+                session.execute(text(
+                    "UPDATE ERP_Characteristic "
+                    "SET IsActive = 1, SortOrder = :so, UpdatedAt = :now WHERE Id = :id"
+                ), to_activate)
+            if to_deactivate:
+                session.execute(text(
+                    "UPDATE ERP_Characteristic SET IsActive = 0, UpdatedAt = :now WHERE Id = :id"
+                ), to_deactivate)
+                counts['deactivated'] = len(to_deactivate)
+
+            # Ссылки позиций на наборы общих характеристик (Total_Price.CharSetId)
+            if charset_assign:
+                current_rows = session.execute(text(
+                    "SELECT DISTINCT ArticlePC, CharSetId FROM Total_Price "
+                    "WHERE CharSetId IS NOT NULL"
+                )).fetchall()
+                current = {}
+                for apc, sid in current_rows:
+                    if apc:
+                        current[str(apc).strip().casefold()] = (str(apc), str(sid or ''))
+                to_set = {}
+                to_clear = set()
+                for code, set_id in charset_assign.items():
+                    cur = current.get(code.casefold())
+                    if set_id:
+                        if not cur or cur[1] != set_id:
+                            to_set[cur[0] if cur else code] = set_id
+                    elif cur:
+                        to_clear.add(cur[0])
+                if to_set:
+                    session.execute(text(
+                        "UPDATE Total_Price SET CharSetId = :sid WHERE ArticlePC = :code"
+                    ), [{'code': c, 'sid': s} for c, s in to_set.items()])
+                if to_clear:
+                    session.execute(text(
+                        "UPDATE Total_Price SET CharSetId = NULL WHERE ArticlePC = :code"
+                    ), [{'code': c} for c in to_clear])
+                counts['links_updated'] = len(to_set) + len(to_clear)
+
+            session.commit()
+
+        logger.info(
+            "[ERP] ERP_Characteristic: наборов=%d, индивид.позиций=%d, "
+            "добавлено=%d, возвращено=%d, скрыто=%d, ссылок обновлено=%d",
+            counts['sets'], counts['individual_items'], counts['added'],
+            counts['reactivated'], counts['deactivated'], counts['links_updated'],
+        )
+        return counts
+
+    def rebind_characteristics(self, old_code: str, new_code: str) -> int:
+        """Переносит индивидуальные характеристики с устаревшего кода 1С на живой.
+
+        Дубли (та же характеристика уже есть у нового кода) удаляются,
+        остальные строки переезжают на новый код.
+        """
+        old_code = (old_code or '').strip()
+        new_code = (new_code or '').strip()
+        if not old_code or not new_code or old_code == new_code:
+            return 0
+        with self.SessionLocal() as session:
+            session.execute(text("""
+                DELETE FROM ERP_Characteristic
+                WHERE Id IN (
+                    SELECT c1.Id
+                    FROM ERP_Characteristic c1
+                    INNER JOIN ERP_Characteristic c2
+                        ON c2.ArticlePC = :new_code
+                       AND UPPER(c2.CharName) = UPPER(c1.CharName)
+                    WHERE c1.ArticlePC = :old_code
+                )
+            """), {'old_code': old_code, 'new_code': new_code})
+            result = session.execute(text("""
+                UPDATE ERP_Characteristic
+                SET ArticlePC = :new_code, UpdatedAt = :now
+                WHERE ArticlePC = :old_code
+            """), {'old_code': old_code, 'new_code': new_code, 'now': datetime.now()})
+            session.commit()
+            return result.rowcount
+
+    def purge_orphan_characteristics(self) -> int:
+        """Удаляет индивидуальные характеристики, чей код 1С исчез из Total_Price."""
+        try:
+            with self.SessionLocal() as session:
+                result = session.execute(text("""
+                    DELETE FROM ERP_Characteristic
+                    WHERE ArticlePC IS NOT NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM Total_Price tp
+                          WHERE tp.ArticlePC = ERP_Characteristic.ArticlePC
+                      )
+                """))
+                session.commit()
+                return result.rowcount
+        except Exception as e:
+            logger.error("[ERP] Ошибка purge_orphan_characteristics: %s", e)
+            return 0
 
     def cleanup_none_strings(self):
         """Заменяет строки 'None' на пустые строки во всех текстовых полях.

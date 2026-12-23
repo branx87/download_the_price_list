@@ -54,6 +54,14 @@ class Settings:
     # Если не задан — строится из ERP_BASE_URL (соседний метод NomenklaturaDeleted).
     ERP_DELETED_URL = os.getenv('ERP_DELETED_URL', '')
 
+    # Общие характеристики номенклатуры (эндпоинт 1С отдаёт словарь
+    # { "<GUID вида номенклатуры>": {"name": "...", "characteristics": [...]} }).
+    # Если не задан — пробуются соседние методы от ERP_BASE_URL:
+    # Characteristics, NomenklaturaCharacteristics, GeneralCharacteristics.
+    # Индивидуальные характеристики приходят в самой позиции
+    # (characteristics_mode = "individual", characteristics = [...]).
+    ERP_CHARACTERISTICS_URL = os.getenv('ERP_CHARACTERISTICS_URL', '')
+
     # Файл с метками отзывов: какие позиции помечены именно по данным 1С.
     # По нему понимаем, что именно можно вернуть в активные, когда метку в 1С сняли.
     ERP_TOMBSTONE_FILE = PROJECT_ROOT / "data" / "erp_tombstones.json"
