@@ -84,6 +84,9 @@ DEFAULT_ALIASES: Dict[str, List[str]] = {
     'currency': [
         'валюта',
     ],
+    'item_type': [
+        'вид номенклатуры',
+    ],
 }
 
 
@@ -93,6 +96,7 @@ DEFAULT_REQUIRED: Set[str] = {'article', 'price'}
 # Роли, которые могут отсутствовать без падения парсинга.
 DEFAULT_OPTIONAL: Set[str] = {
     'description', 'units', 'manufacturer', 'code_1c', 'quantity', 'currency',
+    'item_type',
 }
 
 # Порядок приоритета ролей при маппинге колонок: более специфичные проверяются
@@ -107,6 +111,8 @@ ROLE_PRIORITY: List[str] = [
     'manufacturer',
     'quantity',
     'currency',
+    'item_type',   # «Вид номенклатуры» — в самом конце, чтобы не перехватить
+                   # колонку у других ролей
 ]
 
 # Кандидаты для price-фолбэка — только колонки, означающие цену ЕДИНИЦЫ
@@ -415,6 +421,10 @@ class FlexiblePriceParser(IParser):
         # в шапке; иначе остаётся пустым и в БД не пишется.
         code_1c = (cell('code_1c') or '').strip()
 
+        # Вид номенклатуры (опционально): колонка «Вид номенклатуры».
+        # По ней позже проставляется ссылка на набор общих характеристик 1С.
+        item_type = (cell('item_type') or '').strip()
+
         try:
             return PriceItem(
                 vendor=vendor,
@@ -424,6 +434,7 @@ class FlexiblePriceParser(IParser):
                 units=units,
                 storage='',
                 code_1c=code_1c,
+                item_type=item_type,
             )
         except ValueError as e:
             logger.debug(

@@ -97,6 +97,60 @@ def test_match_type_guid():
     assert _match_type_guid('', guid_by_name, guid_by_norm) == ''
 
 
+def test_price_file_item_type():
+    """Вид номенклатуры из прайс-файла → CharSetId позиции."""
+    import openpyxl
+
+    from adapters.parsers.flexible_price_parser import FlexiblePriceParser
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        # 1. Прайс-файл с колонкой «Вид номенклатуры»
+        xlsx = Path(tmp) / 'price.xlsx'
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(['Артикул', 'Наименование', 'Цена', 'Вид номенклатуры'])
+        ws.append(['КПСЭнг(А)-FRLSLTx осн', 'Кабель пожарной сигнализации', '100', TYPE_GENERAL])
+        ws.append(['КПСнг(А)-FRLS осн', 'Кабель огнестойкий', '200', 'Сырье и материалы (10.01)'])
+        wb.save(xlsx)
+
+        parser = FlexiblePriceParser({'vendor_from_column': False}, normalizer=None)
+        items = parser.parse(xlsx, vendor='Прочие ПР')
+        assert len(items) == 2, items
+        # статья нормализуется парсером (верхний регистр), вид номенклатуры — нет
+        item_general = [i for i in items if i.item_type == TYPE_GENERAL][0]
+        item_other = [i for i in items if i.item_type == 'Сырье и материалы (10.01)'][0]
+        assert item_general.item_type == TYPE_GENERAL, item_general.item_type
+        assert item_other.item_type == 'Сырье и материалы (10.01)', item_other.item_type
+
+        # 2. Проставляем CharSetId тем видом, который знаем
+        SqlRepository._schema_initialized = False
+        repo = SqlRepository(_create_db(tmp))
+        repo.upsert_characteristic_sets({GUID_GENERAL: TYPE_GENERAL})
+
+        updated = repo.apply_item_type_charset([
+            {'vendor': 'Прочие ПР', 'part_num': 'КПСЭнг(А)-FRLSLTx осн',
+             'item_type': item_general.item_type, 'code_1c': CODE_CABLE},
+            {'vendor': 'Прочие ПР', 'part_num': 'КПСнг(А)-FRLS осн',
+             'item_type': item_other.item_type, 'code_1c': CODE_IND},
+        ])
+        assert updated == 1, updated
+
+        def q(sql, params=None):
+            with repo.engine.connect() as conn:
+                return conn.execute(text(sql), params or {}).fetchall()
+
+        rows = q("SELECT ArticlePC, CharSetId FROM Total_Price "
+                 "WHERE ArticlePC IN (:a, :b)", {'a': CODE_CABLE, 'b': CODE_IND})
+        links = dict(rows)
+        assert links[CODE_CABLE] == GUID_GENERAL, links
+        # другой вид номенклатуры набору не соответствует — ссылка не ставится
+        assert links[CODE_IND] is None, links
+
+        repo.engine.dispose()
+
+    print('OK: test_price_file_item_type')
+
+
 def test_sync_characteristics():
     # ignore_cleanup_errors: Windows держит файл БД, пока открыт хотя бы один
     # пул соединений — чистим каталог «мягко»
@@ -300,5 +354,6 @@ def test_sync_characteristics():
 if __name__ == '__main__':
     test_clean_char_values()
     test_match_type_guid()
+    test_price_file_item_type()
     test_sync_characteristics()
     print('ALL TESTS PASSED')

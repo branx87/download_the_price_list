@@ -271,6 +271,30 @@ class SyncService:
                 except Exception as e:
                     logger.warning("⚠️ Не удалось обновить ArticlePC: %s", e)
 
+            # CharSetId: вид номенклатуры из прайс-файла («Вид номенклатуры»)
+            # → набор общих характеристик 1С. Нужно для позиций, которых нет
+            # в выгрузке номенклатуры 1С (приехали только из прайс-файла).
+            items_with_type = [
+                {
+                    'vendor': i.vendor,
+                    'part_num': i.article,
+                    'item_type': i.item_type,
+                    'code_1c': i.code_1c,
+                }
+                for i in to_add + to_update if i.item_type
+            ]
+            if items_with_type and hasattr(self.repository, 'apply_item_type_charset'):
+                try:
+                    charset_updated = self.repository.apply_item_type_charset(items_with_type)
+                    if charset_updated:
+                        logger.info(
+                            "🧬 CharSetId проставлен для %d позиций "
+                            "(вид номенклатуры из прайс-файла)",
+                            charset_updated,
+                        )
+                except Exception as e:
+                    logger.warning("⚠️ Не удалось проставить CharSetId: %s", e)
+
             # Позиции "по запросу": новые добавляем, существующим обновляем PriceText
             if price_on_request_new:
                 self.repository.add_items(price_on_request_new, synonyms_map=synonyms_map)

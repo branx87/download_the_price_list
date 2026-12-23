@@ -25,6 +25,15 @@ def _norm_char_name(name: str) -> str:
     return re.sub(r'[^0-9a-zA-Zа-яА-ЯёЁ]+', '', name or '').casefold()
 
 
+def _norm_type_name(name: str) -> str:
+    """Название вида номенклатуры: схлопнутые пробелы, нижний регистр.
+
+    Пунктуацию НЕ убираем: «Сырье и материалы (10.01)» и
+    «Сырье и материалы (10.01) с ОБЩИМ хар» — разные виды.
+    """
+    return re.sub(r'\s+', ' ', name or '').strip().casefold()
+
+
 class SqlRepository(IRepository):
     """Репозиторий для работы с SQL БД через SQLAlchemy"""
 
@@ -207,6 +216,13 @@ class SqlRepository(IRepository):
                         "CREATE UNIQUE INDEX IF NOT EXISTS UX_ERP_Characteristic_Set "
                         "ON ERP_Characteristic (SetId, CharName) WHERE SetId IS NOT NULL"
                     ))
+                    session.execute(text("""
+                        CREATE TABLE IF NOT EXISTS ERP_CharacteristicSet (
+                            SetId     TEXT NOT NULL PRIMARY KEY,
+                            Name      TEXT NOT NULL,
+                            UpdatedAt TEXT NOT NULL
+                        )
+                    """))
                 else:
                     has_col = session.execute(
                         text("SELECT COL_LENGTH('dbo.Total_Price', 'CharSetId')")
@@ -251,6 +267,25 @@ class SqlRepository(IRepository):
                         ), {'n': idx_name}).fetchone()
                         if not found:
                             session.execute(text(ddl))
+
+                    # Справочник «вид номенклатуры → GUID набора общих характеристик».
+                    # Наполняется из общего эндпоинта 1С; по нему прайс-импорт
+                    # проставляет Total_Price.CharSetId.
+                    set_exists = session.execute(
+                        text("SELECT OBJECT_ID('dbo.ERP_CharacteristicSet', 'U')")
+                    ).scalar()
+                    if not set_exists:
+                        session.execute(text("""
+                            CREATE TABLE dbo.ERP_CharacteristicSet (
+                                SetId     NVARCHAR(64) NOT NULL CONSTRAINT PK_ERP_CharacteristicSet PRIMARY KEY,
+                                Name      NVARCHAR(255) NOT NULL,
+                                UpdatedAt DATETIME2 NOT NULL CONSTRAINT DF_ERP_CharSet_Updated DEFAULT (SYSDATETIME())
+                            )
+                        """))
+                        session.execute(text(
+                            "CREATE INDEX IX_ERP_CharacteristicSet_Name "
+                            "ON dbo.ERP_CharacteristicSet (Name)"
+                        ))
                 session.commit()
                 logger.info("[ERP] Схема характеристик проверена/создана (ERP_Characteristic)")
         except Exception as e:
@@ -518,6 +553,179 @@ class SqlRepository(IRepository):
             counts['deleted'], counts['links_updated'],
         )
         return counts
+
+    def upsert_characteristic_sets(self, sets: dict) -> int:
+        """Обновляет справочник «вид номенклатуры → GUID набора общих характеристик».
+
+        sets — {SetId: название вида номенклатуры}, полный снимок с общего
+        эндпоинта 1С. Наборы, которых больше нет в снимке, удаляются.
+        """
+        if not sets:
+            return 0
+        now = datetime.now()
+        incoming = {
+            str(set_id).strip(): (name or '').strip()
+            for set_id, name in sets.items() if str(set_id).strip()
+        }
+        with self.SessionLocal() as session:
+            current = {
+                str(row[0]).strip(): str(row[1] or '')
+                for row in session.execute(text(
+                    "SELECT SetId, Name FROM ERP_CharacteristicSet"
+                )).fetchall()
+            }
+            to_insert = [
+                {'set_id': set_id, 'name': name, 'now': now}
+                for set_id, name in incoming.items() if set_id not in current
+            ]
+            to_update = [
+                {'set_id': set_id, 'name': name, 'now': now}
+                for set_id, name in incoming.items()
+                if set_id in current and current[set_id] != name
+            ]
+            to_delete = [set_id for set_id in current if set_id not in incoming]
+
+            if to_insert:
+                session.execute(text(
+                    "INSERT INTO ERP_CharacteristicSet (SetId, Name, UpdatedAt) "
+                    "VALUES (:set_id, :name, :now)"
+                ), to_insert)
+            if to_update:
+                session.execute(text(
+                    "UPDATE ERP_CharacteristicSet SET Name = :name, UpdatedAt = :now "
+                    "WHERE SetId = :set_id"
+                ), to_update)
+            if to_delete:
+                session.execute(text(
+                    "DELETE FROM ERP_CharacteristicSet WHERE SetId = :set_id"
+                ), [{'set_id': set_id} for set_id in to_delete])
+            session.commit()
+
+        logger.info(
+            "[ERP] Справочник наборов общих характеристик: +%d, обновлено %d, удалено %d",
+            len(to_insert), len(to_update), len(to_delete),
+        )
+        return len(to_insert) + len(to_update)
+
+    def get_characteristic_set_guids(self) -> dict:
+        """Карта «нормализованное название вида номенклатуры → GUID набора»."""
+        try:
+            with self.SessionLocal() as session:
+                rows = session.execute(text(
+                    "SELECT SetId, Name FROM ERP_CharacteristicSet"
+                )).fetchall()
+        except Exception as e:
+            logger.error("[ERP] Ошибка чтения ERP_CharacteristicSet: %s", e)
+            return {}
+        result = {}
+        for set_id, name in rows:
+            key = _norm_type_name(name or '')
+            if key:
+                result[key] = str(set_id).strip()
+        return result
+
+    def apply_item_type_charset(self, items: List[dict]) -> int:
+        """Проставляет Total_Price.CharSetId по виду номенклатуры из прайс-файла.
+
+        items — список dict: vendor, part_num, item_type, code_1c.
+        Название вида ищется в dbo.ERP_CharacteristicSet (наполняется ERP-синком
+        из общего эндпоинта 1С) — строгое совпадение, без подстрочных:
+        «Сырье и материалы (10.01)» и «… с ОБЩИМ хар» — разные виды.
+        """
+        if not items:
+            return 0
+        guid_by_name = self.get_characteristic_set_guids()
+        if not guid_by_name:
+            logger.info(
+                "[PRICE] Справочник наборов общих характеристик пуст — CharSetId не проставляем"
+            )
+            return 0
+
+        payload = []
+        unknown = {}
+        for item in items:
+            type_name = (item.get('item_type') or '').strip()
+            if not type_name:
+                continue
+            guid = guid_by_name.get(_norm_type_name(type_name))
+            if not guid:
+                unknown[type_name] = unknown.get(type_name, 0) + 1
+                continue
+            payload.append({
+                'vendor': (item.get('vendor') or '').strip(),
+                'part_num': (item.get('part_num') or '').strip(),
+                'code_1c': (item.get('code_1c') or '').strip(),
+                'set_id': guid,
+            })
+        if unknown:
+            logger.warning(
+                "[PRICE] Виды номенклатуры без набора общих характеристик: %s",
+                '; '.join(
+                    f'{name!r} — {cnt}'
+                    for name, cnt in sorted(unknown.items(), key=lambda x: -x[1])[:10]
+                ),
+            )
+        if not payload:
+            return 0
+
+        updated = 0
+        with self.SessionLocal() as session:
+            if self.is_sqlite:
+                for row in payload:
+                    res = session.execute(text(
+                        "UPDATE Total_Price SET CharSetId = :set_id "
+                        "WHERE (Vendor = :vendor AND Part_Num = :part_num) "
+                        "OR (:code_1c <> '' AND ArticlePC = :code_1c)"
+                    ), row)
+                    updated += res.rowcount
+            else:
+                session.execute(text("""
+                    CREATE TABLE #tmp_charset (
+                        Vendor NVARCHAR(255),
+                        Part_Num NVARCHAR(255),
+                        Code1C NVARCHAR(255),
+                        CharSetId NVARCHAR(64)
+                    )
+                """))
+                try:
+                    for i in range(0, len(payload), 1000):
+                        session.execute(text(
+                            "INSERT INTO #tmp_charset (Vendor, Part_Num, Code1C, CharSetId) "
+                            "VALUES (:vendor, :part_num, :code_1c, :set_id)"
+                        ), payload[i:i + 1000])
+
+                    # 1. По коду 1С — самая точная привязка
+                    res = session.execute(text("""
+                        UPDATE tp
+                        SET tp.CharSetId = t.CharSetId
+                        FROM Total_Price tp
+                        INNER JOIN #tmp_charset t ON t.Code1C = tp.ArticlePC
+                        WHERE t.Code1C <> ''
+                          AND (tp.CharSetId IS NULL OR tp.CharSetId <> t.CharSetId)
+                    """))
+                    updated += res.rowcount
+
+                    # 2. По вендору + артикулу (как в bulk_set_article_pc)
+                    res = session.execute(text("""
+                        UPDATE tp
+                        SET tp.CharSetId = t.CharSetId
+                        FROM Total_Price tp
+                        INNER JOIN #tmp_charset t
+                            ON tp.Vendor = t.Vendor
+                           AND UPPER(REPLACE(REPLACE(tp.Part_Num, ' ', ''), CHAR(9), ''))
+                             = UPPER(REPLACE(REPLACE(t.Part_Num, ' ', ''), CHAR(9), ''))
+                        WHERE (tp.CharSetId IS NULL OR tp.CharSetId <> t.CharSetId)
+                    """))
+                    updated += res.rowcount
+                finally:
+                    session.execute(text("DROP TABLE #tmp_charset"))
+            session.commit()
+
+        logger.info(
+            "[PRICE] CharSetId проставлен по виду номенклатуры: %d строк (%d позиций)",
+            updated, len(payload),
+        )
+        return updated
 
     def rebind_characteristics(self, old_code: str, new_code: str) -> int:
         """Переносит индивидуальные характеристики с устаревшего кода 1С на живой.

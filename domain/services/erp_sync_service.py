@@ -582,6 +582,7 @@ class ErpSyncService:
             general_sets = None
             guid_by_name = {}
             guid_by_norm = {}
+            set_names = {}
             if general_raw is not None:
                 general_sets = {}
                 for guid, entry in general_raw.items():
@@ -595,6 +596,7 @@ class ErpSyncService:
                     set_name = (entry.get('name') or '').strip()
                     if not set_name:
                         continue
+                    set_names[set_id] = set_name
                     key = _norm_char_name(set_name)
                     if key in guid_by_norm and guid_by_norm[key] != set_id:
                         logger.warning(
@@ -605,6 +607,16 @@ class ErpSyncService:
                         continue
                     guid_by_name[set_name.casefold()] = set_id
                     guid_by_norm[key] = set_id
+
+                # Справочник «вид номенклатуры → GUID набора»: по нему прайс-импорт
+                # проставляет CharSetId позициям, которых нет в выгрузке 1С.
+                try:
+                    self.repository.upsert_characteristic_sets(set_names)
+                except Exception as e:
+                    logger.error(
+                        "[ERP] Не удалось обновить справочник наборов общих "
+                        "характеристик: %s", e,
+                    )
 
             individual = {}
             charset_assign = {}
