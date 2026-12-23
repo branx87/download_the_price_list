@@ -577,10 +577,11 @@ async def _run_erp_sync(chat_id: int, message_id: int, context: ContextTypes.DEF
             report_lines.append(f"🚫 Удалено из прайса (мусор из 1С): {result.deleted_from_pricelist}")
         if result.rebound:
             report_lines.append(f"♻️ Перепривязано на живой код 1С: {result.rebound}")
-        if result.char_added or result.char_reactivated or result.char_deactivated:
+        if (result.char_added or result.char_reactivated or result.char_deactivated
+                or result.char_renamed or result.char_deleted):
             report_lines.append(
                 f"🧬 Характеристики: +{result.char_added + result.char_reactivated}, "
-                f"скрыто {result.char_deactivated}"
+                f"заменено {result.char_renamed}, скрыто {result.char_deactivated}"
             )
 
         if result.skipped_duplicates > 0:

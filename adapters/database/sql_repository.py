@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 from typing import List, Set, Optional
 from datetime import datetime, timedelta
@@ -12,6 +13,16 @@ from domain.services.data_normalizer import DataNormalizer
 
 
 logger = logging.getLogger(__name__)
+
+
+def _norm_char_name(name: str) -> str:
+    """Имя характеристики без пробелов и пунктуации, в нижнем регистре.
+
+    Нужно, чтобы отличить «то же самое значение, другой текст»
+    ("CND13812LN, серебристый" → "CND13812LN серебристый") от действительно
+    другой характеристики.
+    """
+    return re.sub(r'[^0-9a-zA-Zа-яА-ЯёЁ]+', '', name or '').casefold()
 
 
 class SqlRepository(IRepository):
@@ -262,9 +273,14 @@ class SqlRepository(IRepository):
 
         Строки не удаляются, а скрываются (IsActive=0): если характеристика
         вернётся в 1С — она снова станет активной со своим Labor.
+
+        Если значение в 1С переименовали (например, убрали запятую), новая
+        строка не создаётся — существующая обновляется на месте (CharName),
+        чтобы Id и Labor остались прежними.
         """
         counts = {
             'added': 0, 'reactivated': 0, 'deactivated': 0,
+            'renamed': 0, 'deleted': 0,
             'sets': len(general_sets) if general_sets else 0,
             'individual_items': len(individual) if individual else 0,
             'links_updated': 0,
@@ -278,29 +294,29 @@ class SqlRepository(IRepository):
         }
         now = datetime.now()
 
-        # Входящие строки: key = (kind, scope_cf, name_cf)
-        incoming = {}
+        # ── Раскладываем входящие значения по «областям» ─────────────────────
+        # Область = набор общих характеристик (SetId) либо код позиции (ArticlePC).
+        incoming_scopes = {}
+        scope_ids = {}
         if general_sets is not None:
             for set_id, names in general_sets.items():
                 sid = str(set_id).strip()
                 if not sid:
                     continue
-                for sort_order, name in enumerate(names or []):
-                    name = str(name).strip()
-                    if not name:
-                        continue
-                    key = ('G', sid.casefold(), name.casefold())
-                    incoming.setdefault(key, ('G', sid, name, sort_order))
+                scope_ids[('G', sid.casefold())] = sid
+                incoming_scopes[('G', sid.casefold())] = [
+                    (index, str(name).strip())
+                    for index, name in enumerate(names or []) if str(name).strip()
+                ]
         for code, names in individual.items():
             code = str(code).strip()
             if not code:
                 continue
-            for sort_order, name in enumerate(names or []):
-                name = str(name).strip()
-                if not name:
-                    continue
-                key = ('I', code.casefold(), name.casefold())
-                incoming.setdefault(key, ('I', code, name, sort_order))
+            scope_ids[('I', code.casefold())] = code
+            incoming_scopes[('I', code.casefold())] = [
+                (index, str(name).strip())
+                for index, name in enumerate(names or []) if str(name).strip()
+            ]
 
         with self.SessionLocal() as session:
             rows = session.execute(text(
@@ -308,48 +324,128 @@ class SqlRepository(IRepository):
                 "FROM ERP_Characteristic"
             )).fetchall()
 
-            existing = {}
+            existing_scopes = {}
             for rid, apc, set_id, name, active, sort_order in rows:
                 if apc is not None:
-                    key = ('I', str(apc).strip().casefold(), str(name).strip().casefold())
+                    scope = ('I', str(apc).strip().casefold())
                 elif set_id is not None:
-                    key = ('G', str(set_id).strip().casefold(), str(name).strip().casefold())
+                    scope = ('G', str(set_id).strip().casefold())
                 else:
                     continue
-                existing.setdefault(key, (rid, bool(active), sort_order or 0))
+                existing_scopes.setdefault(scope, []).append({
+                    'id': rid,
+                    'name': str(name).strip(),
+                    'sort': sort_order or 0,
+                    'active': bool(active),
+                })
 
             to_insert = []
-            to_activate = []
+            to_activate = []   # реактивация / новый SortOrder
+            to_rename = []     # замена значения на месте (значение переименовали в 1С)
             to_deactivate = []
+            to_delete = []     # легаси-мусор прошлых версий синка
 
-            for key, (kind, scope, name, sort_order) in incoming.items():
-                row = existing.get(key)
-                if row is None:
+            for scope in set(incoming_scopes) | set(existing_scopes):
+                kind, scope_key = scope
+                # позиции, которых нет в текущей выгрузке, не трогаем
+                if kind == 'I' and scope_key not in processed_cf:
+                    continue
+                # общие — только при полном снимке с эндпоинта
+                if kind == 'G' and general_sets is None:
+                    continue
+
+                inc = incoming_scopes.get(scope, [])
+                exc = existing_scopes.get(scope, [])
+
+                # 1. Совпадение по названию — обычный случай
+                by_name = {}
+                for row in exc:
+                    by_name.setdefault(row['name'].casefold(), row)
+                touched = set()
+                for index, name in inc:
+                    row = by_name.get(name.casefold())
+                    if row is None or row['id'] in touched:
+                        continue
+                    touched.add(row['id'])
+                    if not row['active']:
+                        counts['reactivated'] += 1
+                        to_activate.append({'id': row['id'], 'so': index, 'now': now})
+                    elif row['sort'] != index:
+                        to_activate.append({'id': row['id'], 'so': index, 'now': now})
+
+                leftover_inc = [(index, name) for index, name in inc
+                                if name.casefold() not in by_name]
+                leftover_exc = [row for row in exc if row['id'] not in touched]
+
+                # 2. Замена на месте — новая строка не создаётся:
+                #    2a. то же значение, другой текст
+                #        ("CND13812LN, серебристый" → "CND13812LN серебристый");
+                #    2b. значение осталось на своей позиции в списке 1С.
+                #    Так сохраняются Id и Labor.
+                by_norm = {}
+                for row in leftover_exc:
+                    by_norm.setdefault(_norm_char_name(row['name']), row)
+                renamed_ids = set()
+                renamed_indexes = set()
+                rest_inc = []
+                for index, name in leftover_inc:
+                    row = by_norm.get(_norm_char_name(name))
+                    if row is None or row['id'] in renamed_ids:
+                        rest_inc.append((index, name))
+                        continue
+                    renamed_ids.add(row['id'])
+                    renamed_indexes.add(index)
+                    touched.add(row['id'])
+                    to_rename.append({
+                        'id': row['id'], 'name': name, 'so': index, 'now': now,
+                    })
+                    if not row['active']:
+                        counts['reactivated'] += 1
+
+                leftover_exc_rest = [row for row in leftover_exc if row['id'] not in renamed_ids]
+                by_sort = {row['sort']: row for row in leftover_exc_rest}
+                for index, name in rest_inc:
+                    row = by_sort.get(index)
+                    if row is None or row['id'] in renamed_ids:
+                        continue
+                    renamed_ids.add(row['id'])
+                    renamed_indexes.add(index)
+                    touched.add(row['id'])
+                    to_rename.append({
+                        'id': row['id'], 'name': name, 'so': index, 'now': now,
+                    })
+                    if not row['active']:
+                        counts['reactivated'] += 1
+
+                # 3. Новые значения — добавляем
+                scope_id = scope_ids.get(scope)
+                for index, name in rest_inc:
+                    if index in renamed_indexes:
+                        continue
                     to_insert.append({
-                        'ArticlePC': scope if kind == 'I' else None,
-                        'SetId': scope if kind == 'G' else None,
+                        'ArticlePC': scope_id if kind == 'I' else None,
+                        'SetId': scope_id if kind == 'G' else None,
                         'CharName': name,
-                        'SortOrder': sort_order,
+                        'SortOrder': index,
                         'UpdatedAt': now,
                     })
-                else:
-                    rid, active, old_sort = row
-                    if not active or old_sort != sort_order:
-                        if not active:
-                            counts['reactivated'] += 1
-                        to_activate.append({'id': rid, 'so': sort_order, 'now': now})
 
-            for key, (rid, active, _sort) in existing.items():
-                if key in incoming or not active:
-                    continue
-                kind, scope_cf, _name_cf = key
-                if kind == 'I':
-                    # скрываем только у позиций, которые пришли в текущей выгрузке
-                    if scope_cf in processed_cf:
-                        to_deactivate.append({'id': rid, 'now': now})
-                elif general_sets is not None:
-                    # общие — полный снимок: чего нет в эндпоинте, то скрываем
-                    to_deactivate.append({'id': rid, 'now': now})
+                # 4. Пропавшие значения — скрываем (Labor сохраняем)
+                for row in leftover_exc_rest:
+                    if row['id'] in renamed_ids:
+                        continue
+                    if row['active']:
+                        to_deactivate.append({'id': row['id'], 'now': now})
+                        counts['deactivated'] += 1
+
+                # 5. Легаси-мусор: строка, скрытая прошлым синком, но совпадающая
+                #    с активной по сути (то же значение, другой текст) — удаляем
+                active_norm = {_norm_char_name(row['name']) for row in exc if row['active']}
+                for row in exc:
+                    if row['active'] or row['id'] in touched:
+                        continue
+                    if _norm_char_name(row['name']) in active_norm:
+                        to_delete.append({'id': row['id']})
 
             if to_insert:
                 insert_sql = text(
@@ -366,11 +462,21 @@ class SqlRepository(IRepository):
                     "UPDATE ERP_Characteristic "
                     "SET IsActive = 1, SortOrder = :so, UpdatedAt = :now WHERE Id = :id"
                 ), to_activate)
+            if to_rename:
+                session.execute(text(
+                    "UPDATE ERP_Characteristic SET CharName = :name, IsActive = 1, "
+                    "SortOrder = :so, UpdatedAt = :now WHERE Id = :id"
+                ), to_rename)
+                counts['renamed'] = len(to_rename)
             if to_deactivate:
                 session.execute(text(
                     "UPDATE ERP_Characteristic SET IsActive = 0, UpdatedAt = :now WHERE Id = :id"
                 ), to_deactivate)
-                counts['deactivated'] = len(to_deactivate)
+            if to_delete:
+                session.execute(text(
+                    "DELETE FROM ERP_Characteristic WHERE Id = :id"
+                ), to_delete)
+                counts['deleted'] = len(to_delete)
 
             # Ссылки позиций на наборы общих характеристик (Total_Price.CharSetId)
             if charset_assign:
@@ -405,9 +511,11 @@ class SqlRepository(IRepository):
 
         logger.info(
             "[ERP] ERP_Characteristic: наборов=%d, индивид.позиций=%d, "
-            "добавлено=%d, возвращено=%d, скрыто=%d, ссылок обновлено=%d",
+            "добавлено=%d, заменено=%d, возвращено=%d, скрыто=%d, удалено=%d, "
+            "ссылок обновлено=%d",
             counts['sets'], counts['individual_items'], counts['added'],
-            counts['reactivated'], counts['deactivated'], counts['links_updated'],
+            counts['renamed'], counts['reactivated'], counts['deactivated'],
+            counts['deleted'], counts['links_updated'],
         )
         return counts
 

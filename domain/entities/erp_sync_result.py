@@ -26,6 +26,8 @@ class ErpSyncResult:
     char_added: int = 0
     char_reactivated: int = 0
     char_deactivated: int = 0
+    char_renamed: int = 0
+    char_deleted: int = 0
 
     # Детали для отчёта: что именно добавлено/привязано
     added_details: List[Dict[str, str]] = field(default_factory=list)

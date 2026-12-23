@@ -607,12 +607,16 @@ class ErpSyncService:
             result.char_added += counts.get('added', 0)
             result.char_reactivated += counts.get('reactivated', 0)
             result.char_deactivated += counts.get('deactivated', 0)
+            result.char_renamed += counts.get('renamed', 0)
+            result.char_deleted += counts.get('deleted', 0)
 
-            if result.char_added or result.char_reactivated or result.char_deactivated:
+            if (result.char_added or result.char_reactivated or result.char_deactivated
+                    or result.char_renamed or result.char_deleted):
                 logger.info(
-                    "[ERP] Характеристики изменились: добавлено=%d, возвращено=%d, скрыто=%d "
-                    "(наборов=%d, индивид.позиций=%d)",
-                    result.char_added, result.char_reactivated, result.char_deactivated,
+                    "[ERP] Характеристики изменились: добавлено=%d, заменено=%d, "
+                    "возвращено=%d, скрыто=%d, удалено=%d (наборов=%d, индивид.позиций=%d)",
+                    result.char_added, result.char_renamed, result.char_reactivated,
+                    result.char_deactivated, result.char_deleted,
                     result.char_general_sets, result.char_individual_items,
                 )
         except Exception as e:

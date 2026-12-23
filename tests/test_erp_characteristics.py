@@ -30,6 +30,7 @@ CODE_CABLE = 'УП-00598818'
 CODE_IND = 'УП-00577629'
 CODE_PLAIN = 'УП-00000001'
 CODE_OLD = 'УП-77777777'
+CODE_SCRATCH = 'УП-55555555'
 
 
 class _FakeErpClient:
@@ -62,8 +63,10 @@ def _create_db(tmp_dir: str) -> str:
               ('Прочие ПР', 'КПСЭнг(А)-FRLSLTx осн', 'Кабель пожарной сигнализации', :c1, 'active'),
               ('Прочие ПР', 'КПСнг(А)-FRLS осн',     'Кабель огнестойкий',          :c2, 'active'),
               ('Прочие ПР', 'Без характеристик',      'Позиция без характеристик',   :c3, 'active'),
-              ('Прочие ПР', 'Старый формат',          'Позиция старого формата',     :c4, 'active')
-        """), {'c1': CODE_CABLE, 'c2': CODE_IND, 'c3': CODE_PLAIN, 'c4': CODE_OLD})
+              ('Прочие ПР', 'Старый формат',          'Позиция старого формата',     :c4, 'active'),
+              ('Прочие ПР', 'Черновик',               'Позиция для черновиков',      :c5, 'active')
+        """), {'c1': CODE_CABLE, 'c2': CODE_IND, 'c3': CODE_PLAIN, 'c4': CODE_OLD,
+               'c5': CODE_SCRATCH})
     engine.dispose()
     return url
 
@@ -77,7 +80,9 @@ def test_clean_char_values():
 
 
 def test_sync_characteristics():
-    with tempfile.TemporaryDirectory() as tmp:
+    # ignore_cleanup_errors: Windows держит файл БД, пока открыт хотя бы один
+    # пул соединений — чистим каталог «мягко»
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         SqlRepository._schema_initialized = False
         repo = SqlRepository(_create_db(tmp))
 
@@ -144,6 +149,72 @@ def test_sync_characteristics():
                  "WHERE ArticlePC = :c AND CharName = '1x2x0.5'", {'c': CODE_IND})
         assert rows == [(0,)], rows
 
+        # 4a. Значение переименовали в 1С — замена на месте, а не новая строка
+        repo.sync_erp_characteristics(
+            general_sets={GUID_GENERAL: ['3*2.5', '5*10']},
+            individual={CODE_IND: ['1x2x1'], CODE_PLAIN: ['A', 'B']},
+            processed_codes={CODE_CABLE, CODE_IND, CODE_PLAIN},
+            charset_assign={CODE_CABLE: GUID_GENERAL, CODE_IND: None, CODE_PLAIN: None},
+        )
+        row_b = q("SELECT Id FROM ERP_Characteristic "
+                  "WHERE ArticlePC = :c AND CharName = 'B'", {'c': CODE_PLAIN})
+        rows = repo.sync_erp_characteristics(
+            general_sets={GUID_GENERAL: ['3*2.5', '5*10']},
+            individual={CODE_IND: ['1x2x1'], CODE_PLAIN: ['A', 'B2']},
+            processed_codes={CODE_CABLE, CODE_IND, CODE_PLAIN},
+            charset_assign={CODE_CABLE: GUID_GENERAL, CODE_IND: None, CODE_PLAIN: None},
+        )
+        assert rows['renamed'] == 1, rows
+        assert rows['added'] == 0 and rows['deactivated'] == 0, rows
+        renamed_row = q("SELECT Id FROM ERP_Characteristic "
+                        "WHERE ArticlePC = :c AND CharName = 'B2'", {'c': CODE_PLAIN})
+        assert renamed_row == row_b, (renamed_row, row_b)
+
+        # 4b. Легаси-мусор прошлых версий: скрытая строка, совпадающая с активной
+        #      по сути (то же значение, другой текст) — удаляется
+        with repo.engine.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO ERP_Characteristic "
+                "(ArticlePC, SetId, CharName, SortOrder, IsActive, UpdatedAt) "
+                "VALUES (:c, NULL, 'B 2', 1, 0, '2026-01-01 00:00:00')"
+            ), {'c': CODE_PLAIN})
+        rows = repo.sync_erp_characteristics(
+            general_sets={GUID_GENERAL: ['3*2.5', '5*10']},
+            individual={CODE_IND: ['1x2x1'], CODE_PLAIN: ['A', 'B2']},
+            processed_codes={CODE_CABLE, CODE_IND, CODE_PLAIN},
+            charset_assign={CODE_CABLE: GUID_GENERAL, CODE_IND: None, CODE_PLAIN: None},
+        )
+        assert rows['deleted'] == 1, rows
+        assert q("SELECT COUNT(*) FROM ERP_Characteristic WHERE CharName = 'B 2'") == [(0,)]
+
+        # 4в. Переименование с изменением пунктуации — тоже замена на месте
+        repo.sync_erp_characteristics(
+            general_sets={GUID_GENERAL: ['3*2.5', '5*10']},
+            individual={CODE_IND: ['1x2x1'], CODE_PLAIN: ['A', 'B2'],
+                        CODE_SCRATCH: ['CND13812LN, серебристый']},
+            processed_codes={CODE_CABLE, CODE_IND, CODE_PLAIN, CODE_SCRATCH},
+            charset_assign={CODE_CABLE: GUID_GENERAL, CODE_IND: None, CODE_PLAIN: None,
+                            CODE_SCRATCH: None},
+        )
+        row_v = q("SELECT Id FROM ERP_Characteristic "
+                  "WHERE ArticlePC = :c AND CharName = 'CND13812LN, серебристый'",
+                  {'c': CODE_SCRATCH})
+        assert row_v, row_v
+        rows = repo.sync_erp_characteristics(
+            general_sets={GUID_GENERAL: ['3*2.5', '5*10']},
+            individual={CODE_IND: ['1x2x1'], CODE_PLAIN: ['A', 'B2'],
+                        CODE_SCRATCH: ['CND13812LN серебристый']},
+            processed_codes={CODE_CABLE, CODE_IND, CODE_PLAIN, CODE_SCRATCH},
+            charset_assign={CODE_CABLE: GUID_GENERAL, CODE_IND: None, CODE_PLAIN: None,
+                            CODE_SCRATCH: None},
+        )
+        assert rows['renamed'] == 1, rows
+        assert rows['added'] == 0 and rows['deactivated'] == 0, rows
+        renamed = q("SELECT Id FROM ERP_Characteristic "
+                    "WHERE ArticlePC = :c AND CharName = 'CND13812LN серебристый'",
+                    {'c': CODE_SCRATCH})
+        assert renamed == row_v, (renamed, row_v)
+
         # 5. Перепривязка кода 1С переносит характеристики (и активные, и скрытые)
         moved_to = 'УП-00999999'
         moved = repo.rebind_characteristics(CODE_IND, moved_to)
@@ -180,10 +251,12 @@ def test_sync_characteristics():
         assert result.errors == 0, result.error_details
         assert result.char_general_sets == 1, result.char_general_sets
         assert result.char_individual_items == 1, result.char_individual_items
-        # 5*10 скрылась, 3*4 вернулась (reactivated=1), инд. 1x2x0.5 и 1x2x1 добавлены
+        # 5*10 скрылась (её нет в списке набора), 3*4 вернулась (reactivated=1),
+        # индивидуальные 1x2x0.5 и 1x2x1 добавлены заново, а прежние
+        # индивидуальные значения CODE_PLAIN скрыты: позиция стала общей
         assert result.char_added == 2, result
         assert result.char_reactivated == 1, result
-        assert result.char_deactivated == 1, result
+        assert result.char_deactivated == 3, result
         old_set = q("SELECT CharSetId FROM Total_Price WHERE ArticlePC = :c", {'c': CODE_OLD})
         assert old_set == [(GUID_GENERAL,)], old_set
 

@@ -555,7 +555,8 @@ async def _job_erp_sync(context) -> None:
                        or result.deleted_from_pricelist > 0
                        or result.rebound > 0
                        or result.char_added > 0 or result.char_reactivated > 0
-                       or result.char_deactivated > 0)
+                       or result.char_deactivated > 0
+                       or result.char_renamed > 0 or result.char_deleted > 0)
         logger.info("[FIX] Есть изменения: %s", has_changes)
 
         if not has_changes:
@@ -573,10 +574,11 @@ async def _job_erp_sync(context) -> None:
             lines.append(f"🚫 Удалено из прайса (мусор из 1С): {result.deleted_from_pricelist}")
         if result.rebound:
             lines.append(f"♻️ Перепривязано на живой код 1С: {result.rebound}")
-        if result.char_added or result.char_reactivated or result.char_deactivated:
+        if (result.char_added or result.char_reactivated or result.char_deactivated
+                or result.char_renamed or result.char_deleted):
             lines.append(
                 f"🧬 Характеристики: +{result.char_added + result.char_reactivated}, "
-                f"скрыто {result.char_deactivated}"
+                f"заменено {result.char_renamed}, скрыто {result.char_deactivated}"
             )
         if result.errors:
             lines.append(f"❌ Ошибок: {result.errors}")
