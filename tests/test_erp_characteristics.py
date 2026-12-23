@@ -31,6 +31,7 @@ CODE_IND = 'УП-00577629'
 CODE_PLAIN = 'УП-00000001'
 CODE_OLD = 'УП-77777777'
 CODE_SCRATCH = 'УП-55555555'
+CODE_NEW = 'УП-00000099'
 
 
 class _FakeErpClient:
@@ -149,6 +150,93 @@ def test_price_file_item_type():
         repo.engine.dispose()
 
     print('OK: test_price_file_item_type')
+
+
+def test_mapping_file_item_type():
+    """Файл маппинга с колонкой «Вид номенклатуры» → CharSetId по коду 1С."""
+    import openpyxl
+
+    from adapters.parsers.mapping_parser import MappingParser
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        # 1. Файл маппинга из 1С: Артикул + Код + Производитель + Вид номенклатуры
+        xlsx = Path(tmp) / 'mapping.xlsx'
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(['Артикул', 'Код', 'Производитель', 'Вид номенклатуры'])
+        ws.append(['КПСЭнг(А)-FRLSLTx осн', CODE_CABLE, 'Прочие ПР', TYPE_GENERAL])
+        ws.append(['КПСнг(А)-FRLS осн', CODE_IND, 'Прочие ПР', TYPE_INDIVIDUAL])
+        ws.append(['Без характеристик', CODE_PLAIN, 'Прочие ПР', 'Прочее'])
+        wb.save(xlsx)
+
+        parser = MappingParser()
+        items = parser.parse(xlsx)
+        assert len(items) == 3, items
+        assert items[0]['item_type'] == TYPE_GENERAL, items[0]
+        assert items[1]['item_type'] == TYPE_INDIVIDUAL, items[1]
+        assert items[2]['item_type'] == 'Прочее', items[2]
+        # вид номенклатуры не должен ломать разбор обязательных ролей
+        assert items[0]['code'] == CODE_CABLE, items[0]
+        assert items[0]['manufacturer'] == 'ПРОЧИЕ ПР', items[0]
+
+        # 2. Проставляем CharSetId по коду 1С
+        SqlRepository._schema_initialized = False
+        repo = SqlRepository(_create_db(tmp))
+        repo.upsert_characteristic_sets({GUID_GENERAL: TYPE_GENERAL})
+
+        stats = repo.apply_charset_by_codes([
+            {'code': CODE_CABLE, 'manufacturer': 'Прочие ПР',
+             'article': 'КПСЭнг(А)-FRLSLTx осн', 'item_type': TYPE_GENERAL},
+            {'code': CODE_IND, 'manufacturer': 'Прочие ПР',
+             'article': 'КПСнг(А)-FRLS осн', 'item_type': TYPE_INDIVIDUAL},
+            {'code': CODE_PLAIN, 'manufacturer': 'Прочие ПР',
+             'article': 'Без характеристик', 'item_type': 'Прочее'},
+        ])
+        assert stats['by_code'] == 1, stats
+        # «с ИНДИВИДУАЛЬНЫМИ хар» и «Прочее» набора не имеют — ссылка не ставится
+        assert stats['unknown_types'], stats
+        assert stats['no_match'] == [], stats
+
+        def q(sql, params=None):
+            with repo.engine.connect() as conn:
+                return conn.execute(text(sql), params or {}).fetchall()
+
+        links = dict(q("SELECT ArticlePC, CharSetId FROM Total_Price "
+                       "WHERE ArticlePC IN (:a, :b, :c)",
+                       {'a': CODE_CABLE, 'b': CODE_IND, 'c': CODE_PLAIN}))
+        assert links[CODE_CABLE] == GUID_GENERAL, links
+        assert links[CODE_IND] is None and links[CODE_PLAIN] is None, links
+
+        # 3. Повторный запуск того же файла — идемпотентно, ничего не портим
+        stats2 = repo.apply_charset_by_codes([
+            {'code': CODE_CABLE, 'manufacturer': 'Прочие ПР',
+             'article': 'КПСЭнг(А)-FRLSLTx осн', 'item_type': TYPE_GENERAL},
+        ])
+        assert stats2['by_code'] == 0, stats2
+        assert stats2['linked'] == 1, stats2
+        links2 = dict(q("SELECT ArticlePC, CharSetId FROM Total_Price "
+                        "WHERE ArticlePC = :a", {'a': CODE_CABLE}))
+        assert links2[CODE_CABLE] == GUID_GENERAL, links2
+
+        # 4. Позиция без кода 1С — привязка по паре «производитель + артикул»
+        with repo.engine.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO Total_Price (Vendor, Part_Num, Descr, Status) "
+                "VALUES ('Прочие ПР', 'Новый артикул', 'Позиция из прайса', 'active')"
+            ))
+        stats3 = repo.apply_charset_by_codes([
+            {'code': CODE_NEW, 'manufacturer': 'Прочие ПР',
+             'article': 'Новый артикул', 'item_type': TYPE_GENERAL},
+        ])
+        assert stats3['by_pair'] == 1, stats3
+        assert stats3['linked'] == 1, stats3
+        rows = q("SELECT ArticlePC, CharSetId FROM Total_Price WHERE Part_Num = :p",
+                 {'p': 'Новый артикул'})
+        assert rows == [(CODE_NEW, GUID_GENERAL)], rows
+
+        repo.engine.dispose()
+
+    print('OK: test_mapping_file_item_type')
 
 
 def test_sync_characteristics():
@@ -355,5 +443,6 @@ if __name__ == '__main__':
     test_clean_char_values()
     test_match_type_guid()
     test_price_file_item_type()
+    test_mapping_file_item_type()
     test_sync_characteristics()
     print('ALL TESTS PASSED')

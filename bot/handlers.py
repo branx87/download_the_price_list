@@ -1449,11 +1449,37 @@ async def _handle_mapping_upload(update: Update, file_path: Path, context: Conte
             None, repository.bulk_update_article_pc_from_mapping, items
         )
 
+        # Колонка «Вид номенклатуры» в файле → ссылка на набор общих
+        # характеристик 1С (Total_Price.CharSetId). GUID набора берётся
+        # из справочника ERP_CharacteristicSet, не хардкодится.
+        charset_stats = {'by_code': 0, 'by_pair': 0, 'linked': 0}
+        items_with_type = [i for i in items if (i.get('item_type') or '').strip()]
+        if items_with_type:
+            charset_stats = await asyncio.get_event_loop().run_in_executor(
+                None, repository.apply_charset_by_codes, items_with_type
+            )
+
         lines = [
             f"✅ <b>Маппинг загружен!</b>\n",
             f"📥 Записей в файле: {len(items)}",
             f"🔗 Обновлено ArticlePC: {updated}",
         ]
+        if items_with_type:
+            lines.append(
+                f"🧬 CharSetId: привязано {charset_stats.get('linked', 0)} "
+                f"(новых по коду {charset_stats.get('by_code', 0)}, "
+                f"по паре {charset_stats.get('by_pair', 0)})"
+            )
+            unknown = charset_stats.get('unknown_types') or {}
+            if unknown:
+                top = sorted(unknown.items(), key=lambda x: -x[1])[:5]
+                lines.append(
+                    "⚠️ Без набора общих характеристик: "
+                    + '; '.join(f'{name} ({cnt})' for name, cnt in top)
+                )
+            no_match = charset_stats.get('no_match') or []
+            if no_match:
+                lines.append(f"⚠️ Не найдено позиций в БД: {len(no_match)}")
         reply_markup = None
         if not_found:
             lines.append(f"⚠️ Не найдено в БД: {len(not_found)}")

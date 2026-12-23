@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.sql import bindparam
 
 from domain.interfaces.repository import IRepository
 from domain.entities.price_item import PriceItem
@@ -623,6 +624,204 @@ class SqlRepository(IRepository):
             if key:
                 result[key] = str(set_id).strip()
         return result
+
+    def resolve_charset_guids_by_type(self) -> dict:
+        """Карта «вид номенклатуры → GUID набора» из справочника ERP_CharacteristicSet.
+
+        Два ключа на один вид:
+          * нормализованное название (пробелы схлопнуты, регистр не важен);
+          * название без пунктуации (запасной вариант, если 1С написала его
+            иначе: «Сырье и материалы (10.01) с ОБЩИМ хар» / «...с общим хар»).
+
+        Возвращает {normalized_name: guid} — оба варианта в одном словаре.
+        """
+        try:
+            with self.SessionLocal() as session:
+                rows = session.execute(text(
+                    "SELECT SetId, Name FROM ERP_CharacteristicSet"
+                )).fetchall()
+        except Exception as e:
+            logger.error("[ERP] Ошибка чтения ERP_CharacteristicSet: %s", e)
+            return {}
+        result: dict = {}
+        for set_id, name in rows:
+            key = _norm_type_name(name or '')
+            if key and key not in result:
+                result[key] = str(set_id).strip()
+            loose = _norm_char_name(name or '')
+            if loose and loose not in result:
+                result[loose] = str(set_id).strip()
+        return result
+
+    def apply_charset_by_codes(self, items: List[dict]) -> dict:
+        """Проставляет Total_Price.CharSetId по кодам 1С из загруженного файла.
+
+        Файл маппинга может содержать колонку «Вид номенклатуры» — тогда по
+        ней проставляется ссылка на набор общих характеристик 1С.
+
+        items — список dict: code, item_type, vendor (производитель), part_num.
+        GUID набора берётся из dbo.ERP_CharacteristicSet (наполняется ERP-синком
+        из общего эндпоинта 1С) — по полному названию вида, без подстрочных.
+
+        Порядок поиска строки позиции:
+          1. по коду 1С (ArticlePC) — самая точная привязка;
+          2. по паре «производитель + артикул» — для строк, у которых код 1С
+             ещё не проставлен (приехали из прайс-файла).
+
+        Возвращает статистику:
+          {'by_code': N, 'by_pair': M, 'unknown_types': {...}, 'no_match': [...]}
+        """
+        stats = {
+            'by_code': 0,
+            'by_pair': 0,
+            'linked': 0,
+            'unknown_types': {},
+            'no_match': [],
+        }
+        if not items:
+            return stats
+
+        guid_by_type = self.resolve_charset_guids_by_type()
+        if not guid_by_type:
+            logger.info(
+                "[MAPPING] Справочник наборов общих характеристик пуст — "
+                "CharSetId не проставляем"
+            )
+            return stats
+
+        payload = []
+        for item in items:
+            type_name = (item.get('item_type') or '').strip()
+            if not type_name:
+                continue
+            guid = guid_by_type.get(_norm_type_name(type_name))
+            if not guid:
+                guid = guid_by_type.get(_norm_char_name(type_name))
+            if not guid:
+                stats['unknown_types'][type_name] = stats['unknown_types'].get(type_name, 0) + 1
+                continue
+            payload.append({
+                'code': (item.get('code') or '').strip(),
+                'vendor': (item.get('vendor') or item.get('manufacturer') or '').strip(),
+                'part_num': (item.get('part_num') or item.get('article') or '').strip(),
+                'guid': guid,
+            })
+
+        if stats['unknown_types']:
+            logger.warning(
+                "[MAPPING] Виды номенклатуры без набора общих характеристик: %s",
+                '; '.join(
+                    f'{name!r} — {cnt}'
+                    for name, cnt in sorted(stats['unknown_types'].items(),
+                                            key=lambda x: -x[1])[:10]
+                ),
+            )
+        if not payload:
+            return stats
+
+        now = datetime.now()
+        codes = [r['code'].upper() for r in payload if r['code']]
+        if not codes:
+            return stats
+
+        with self.SessionLocal() as session:
+            # Текущее состояние по кодам файла (не по всей таблице).
+            before = {}
+            if codes:
+                rows = session.execute(
+                    text("SELECT UPPER(ArticlePC), CharSetId FROM Total_Price "
+                         "WHERE UPPER(ArticlePC) IN :codes")
+                    .bindparams(bindparam('codes', expanding=True)),
+                    {'codes': codes},
+                ).fetchall()
+                before = {r[0]: (r[1] or '') for r in rows}
+
+            # Проход 1: по коду 1С (ArticlePC) — самая точная привязка.
+            session.execute(text(
+                "UPDATE Total_Price SET CharSetId = :guid, updated_at = :now "
+                "WHERE UPPER(ArticlePC) = :code "
+                "AND (CharSetId IS NULL OR CharSetId <> :guid)"
+            ), [{'guid': r['guid'], 'now': now, 'code': r['code'].upper()}
+                for r in payload if r['code']])
+
+            # Какие коды есть в БД по ArticlePC.
+            known_codes = set(before.keys())
+
+            # Проход 2: по паре «производитель + артикул» — для кодов, которых
+            # нет в БД по ArticlePC (строки прайс-файла без кода 1С).
+            # Сопоставление делаем в Python: SQL UPPER() не работает с кириллицей
+            # в SQLite, а нормализация должна совпадать с DataNormalizer
+            # (как при загрузке маппинга).
+            pair_candidates = [r for r in payload
+                               if r['code'] and r['code'].upper() not in known_codes]
+            if pair_candidates:
+                rows = session.execute(text(
+                    "SELECT Vendor, Part_Num FROM Total_Price "
+                    "WHERE ArticlePC IS NULL OR ArticlePC = ''"
+                )).fetchall()
+                lookup = {}
+                for vendor_raw, part_num_raw in rows:
+                    key = (DataNormalizer.normalize_vendor_name(vendor_raw or ''),
+                           DataNormalizer.normalize_article(part_num_raw or ''))
+                    if not key[0] or not key[1]:
+                        continue
+                    lookup.setdefault(key, []).append((vendor_raw, part_num_raw))
+
+                for row in pair_candidates:
+                    key = (DataNormalizer.normalize_vendor_name(row['vendor']),
+                           DataNormalizer.normalize_article(row['part_num']))
+                    matches = lookup.get(key) or []
+                    if not matches:
+                        continue
+                    for vendor_raw, part_num_raw in matches:
+                        res = session.execute(text(
+                            "UPDATE Total_Price SET CharSetId = :guid, ArticlePC = :code, "
+                            "updated_at = :now "
+                            "WHERE Vendor = :vendor AND Part_Num = :part_num "
+                            "AND (ArticlePC IS NULL OR ArticlePC = '') "
+                            "AND (CharSetId IS NULL OR CharSetId <> :guid)"
+                        ), {
+                            'guid': row['guid'],
+                            'now': now,
+                            'code': row['code'],
+                            'vendor': vendor_raw,
+                            'part_num': part_num_raw,
+                        })
+                        if res.rowcount:
+                            stats['by_pair'] += res.rowcount
+                            known_codes.add(row['code'].upper())
+            session.commit()
+
+            # Итог: у скольких позиций набор проставлен (новых и уже бывших).
+            after = {}
+            if codes:
+                rows = session.execute(
+                    text("SELECT UPPER(ArticlePC), CharSetId FROM Total_Price "
+                         "WHERE UPPER(ArticlePC) IN :codes")
+                    .bindparams(bindparam('codes', expanding=True)),
+                    {'codes': codes},
+                ).fetchall()
+                after = {r[0]: (r[1] or '') for r in rows}
+
+            for row in payload:
+                code = row['code'].upper()
+                if not code:
+                    continue
+                if after.get(code) == row['guid']:
+                    stats['linked'] += 1
+                    # новый набор (раньше его не было) — засчитываем по коду
+                    if before.get(code) != row['guid']:
+                        stats['by_code'] += 1
+                elif code not in known_codes:
+                    stats['no_match'].append(row['code'])
+
+        logger.info(
+            "[MAPPING] CharSetId по виду номенклатуры: по коду=%d, по паре=%d, "
+            "без набора=%d, не найдено=%d",
+            stats['by_code'], stats['by_pair'],
+            sum(stats['unknown_types'].values()), len(stats['no_match']),
+        )
+        return stats
 
     def apply_item_type_charset(self, items: List[dict]) -> int:
         """Проставляет Total_Price.CharSetId по виду номенклатуры из прайс-файла.

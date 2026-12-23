@@ -42,6 +42,11 @@ _MAPPING_ALIASES: Dict[str, List[str]] = {
         'ед изм',
         'ед.',
     ],
+    # item_type — вид номенклатуры. Нужен, чтобы проставить CharSetId:
+    # ссылку позиции на набор общих характеристик 1С.
+    'item_type': [
+        'вид номенклатуры',
+    ],
 }
 
 # Обязательные роли: если их нет в заголовках, файл НЕ считается маппингом.
@@ -96,7 +101,7 @@ def _map_mapping_columns(headers: List[str]) -> Optional[Dict[str, int]]:
     used: Set[int] = set()
     col_map: Dict[str, int] = {}
 
-    for role in ('code_1c', 'description', 'article', 'manufacturer', 'units'):
+    for role in ('code_1c', 'description', 'article', 'manufacturer', 'units', 'item_type'):
         idx = _find_column(headers, _MAPPING_ALIASES[role], used)
         if idx is not None:
             col_map[role] = idx
@@ -123,18 +128,35 @@ class MappingParser:
     code         — код 1С (ArticlePC)
     description  — наименование (из «Наименование для печати» если есть), иначе ''
     units        — единица измерения, иначе ''
+    item_type    — вид номенклатуры (из «Вид номенклатуры» если есть), иначе ''
     """
 
     def parse(self, file_path: str | Path) -> List[dict]:
         file_path_str = str(file_path)
         ext = Path(file_path_str).suffix.lower()
 
-        rows = self._read_rows(file_path_str, ext)
-        if len(rows) < 2:
-            raise ValueError("Excel-файл пуст или содержит только заголовок")
+        sheets = self._read_sheets(file_path_str, ext)
+        if not sheets:
+            raise ValueError("Excel-файл пуст или не содержит листов")
 
-        header_idx, header_row = self._find_header_row(rows)
-        if header_idx is None:
+        # В книге может быть несколько листов (например, «Лист_1» — данные 1С,
+        # «Лист1» — выборка из SQL). Берём тот лист, где есть обязательные
+        # колонки маппинга и больше всего строк данных.
+        best = None
+        for sheet_rows in sheets:
+            if len(sheet_rows) < 2:
+                continue
+            header_idx, header_row = self._find_header_row(sheet_rows)
+            if header_idx is None:
+                continue
+            sheet_col_map = _map_mapping_columns(header_row)
+            if sheet_col_map is None:
+                continue
+            data_count = len(sheet_rows) - header_idx - 1
+            if best is None or data_count > best[0]:
+                best = (data_count, sheet_rows, sheet_col_map)
+
+        if best is None:
             raise ValueError(
                 "Не найдены обязательные колонки маппинга: "
                 "Артикул + Производитель + Код (или их алиасы: "
@@ -142,14 +164,8 @@ class MappingParser:
                 "Проверьте, что файл содержит нужные столбцы."
             )
 
-        col_map = _map_mapping_columns(header_row)
-        if col_map is None:
-            missing = _MAPPING_REQUIRED - set(col_map.keys()) if col_map else _MAPPING_REQUIRED
-            actual = ', '.join(h for h in header_row if h)
-            raise ValueError(
-                f"Не найдены обязательные колонки: {', '.join(sorted(missing))}. "
-                f"Фактические колонки: {actual}"
-            )
+        _, rows, col_map = best
+        header_idx, _ = self._find_header_row(rows)
 
         data_rows = rows[header_idx + 1:]
         items: List[dict] = []
@@ -167,12 +183,16 @@ class MappingParser:
             units = ''
             if 'units' in col_map:
                 units = self._safe_str(self._get(row, col_map['units']))
+            item_type = ''
+            if 'item_type' in col_map:
+                item_type = self._safe_str(self._get(row, col_map['item_type']))
             items.append({
                 'article': article,
                 'manufacturer': manufacturer,
                 'code': code,
                 'description': description,
                 'units': units,
+                'item_type': item_type,
             })
 
         logger.info(
@@ -191,33 +211,42 @@ class MappingParser:
         """
         try:
             ext = Path(str(file_path)).suffix.lower()
-            rows = self._read_rows(str(file_path), ext)
+            sheets = self._read_sheets(str(file_path), ext)
         except Exception as e:
             logger.warning("[MAPPING] detect: не удалось прочитать файл: %s", e)
             return False
-        if not rows:
-            return False
-        header_idx, header_row = self._find_header_row(rows)
-        if header_idx is None:
-            return False
-        col_map = _map_mapping_columns(header_row)
-        return col_map is not None
+        for sheet_rows in sheets:
+            if not sheet_rows:
+                continue
+            header_idx, header_row = self._find_header_row(sheet_rows)
+            if header_idx is None:
+                continue
+            col_map = _map_mapping_columns(header_row)
+            if col_map is not None:
+                return True
+        return False
 
     # ── Внутренние хелперы ───────────────────────────────────────────────────
 
     @staticmethod
-    def _read_rows(file_path: str, ext: str) -> List[List]:
-        """Читает файл и возвращает список строк (list of list)."""
+    def _read_sheets(file_path: str, ext: str) -> List[List[List]]:
+        """Читает ВСЕ листы книги → [[строки листа 1], [строки листа 2], ...].
+
+        Нужен, потому что в книге может быть несколько листов, а нужный
+        (с колонками маппинга) — не обязательно активный.
+        """
         if ext == '.xls':
             try:
                 import xlrd
             except ImportError:
                 raise ValueError("Для чтения .xls нужна библиотека xlrd: pip install xlrd")
             book = xlrd.open_workbook(file_path, formatting_info=False)
-            sheet = book.sheet_by_index(0)
             return [
-                [sheet.cell_value(r, c) for c in range(sheet.ncols)]
-                for r in range(sheet.nrows)
+                [
+                    [sheet.cell_value(r, c) for c in range(sheet.ncols)]
+                    for r in range(sheet.nrows)
+                ]
+                for sheet in book.sheets()
             ]
         if ext == '.xlsx':
             try:
@@ -225,11 +254,20 @@ class MappingParser:
             except ImportError:
                 raise ValueError("Для чтения .xlsx нужна библиотека openpyxl: pip install openpyxl")
             wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
-            ws = wb.active
-            rows = [list(row) for row in ws.iter_rows(values_only=True)]
-            wb.close()
-            return rows
+            try:
+                return [
+                    [list(row) for row in ws.iter_rows(values_only=True)]
+                    for ws in wb.worksheets
+                ]
+            finally:
+                wb.close()
         raise ValueError(f"Неподдерживаемое расширение файла: {ext}. Ожидается .xls или .xlsx")
+
+    @staticmethod
+    def _read_rows(file_path: str, ext: str) -> List[List]:
+        """Строки первого листа (обратная совместимость)."""
+        sheets = MappingParser._read_sheets(file_path, ext)
+        return sheets[0] if sheets else []
 
     @staticmethod
     def _find_header_row(rows: List[List]) -> Tuple[Optional[int], List[str]]:
