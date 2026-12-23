@@ -27,6 +27,15 @@ DEFAULT_URL = 'http://192.168.10.19:6333'
 FALLBACK_URL = 'http://host.docker.internal:6333'
 
 
+def _first_str(payload: dict, keys) -> str:
+    """Первое непустое значение из payload по списку ключей."""
+    for key in keys:
+        value = (payload.get(key) or '').strip()
+        if value:
+            return value
+    return ''
+
+
 def _as_bool(value) -> bool:
     """Признак «Проверен» из payload: 1С кладёт bool, но в индексе могут
     остаться и строки («Да»/«Нет») — приводим к одному виду, иначе
@@ -119,6 +128,12 @@ class QdrantNomenclature:
                     'name': (payload.get('name') or '').strip(),
                     'checked': _as_bool(payload.get('checked')),
                     'date_modified': (payload.get('date_modified') or '').strip(),
+                    # вид номенклатуры: название и (если индексатор кладёт) UID
+                    'item_type': (payload.get('item_type') or '').strip(),
+                    'item_type_guid': _first_str(payload, (
+                        'item_type_id', 'item_type_uid', 'item_type_guid',
+                        'type_id', 'type_uid', 'type_guid', 'uid',
+                    )),
                 })
             return out
 
@@ -128,3 +143,50 @@ class QdrantNomenclature:
 
         self._cache[cache_key] = entries
         return entries
+
+    def fetch_item_type_index(self) -> dict:
+        """Карта «код 1С → вид номенклатуры» по всей коллекции.
+
+        В payload индексатора есть item_type (название вида номенклатуры)
+        и иногда UID вида. Нужна, когда в выгрузке 1С вид номенклатуры не
+        указан или указан иначе, чем в индексе (например, без суффикса
+        «с ОБЩИМ хар»).
+
+        Returns:
+            {code: {'item_type': str, 'guid': str}}
+        """
+        base = self._base_url()
+        index: dict = {}
+        offset = None
+        while True:
+            body = {
+                'limit': 1000,
+                'with_payload': True,
+                'with_vector': False,
+            }
+            if offset is not None:
+                body['offset'] = offset
+            resp = self._session.post(
+                f'{base}/collections/{self.collection}/points/scroll',
+                json=body, timeout=max(self.timeout, 30),
+            )
+            resp.raise_for_status()
+            result = resp.json().get('result', {})
+            points = result.get('points') or []
+            for point in points:
+                payload = point.get('payload') or {}
+                code = (payload.get('code') or '').strip()
+                if not code:
+                    continue
+                index[code] = {
+                    'item_type': (payload.get('item_type') or '').strip(),
+                    'guid': _first_str(payload, (
+                        'item_type_id', 'item_type_uid', 'item_type_guid',
+                        'type_id', 'type_uid', 'type_guid', 'uid',
+                    )),
+                }
+            offset = result.get('next_page_offset')
+            if not offset or not points:
+                break
+        logger.info("[QDRANT] Индекс видов номенклатуры: %d позиций", len(index))
+        return index

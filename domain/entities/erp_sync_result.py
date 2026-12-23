@@ -28,6 +28,10 @@ class ErpSyncResult:
     char_deactivated: int = 0
     char_renamed: int = 0
     char_deleted: int = 0
+    # Сколько позиций получили ссылку на набор общих характеристик
+    # (Total_Price.CharSetId) и сколько осталось без неё
+    char_types_linked: int = 0
+    char_types_unmatched: int = 0
 
     # Детали для отчёта: что именно добавлено/привязано
     added_details: List[Dict[str, str]] = field(default_factory=list)

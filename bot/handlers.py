@@ -583,6 +583,11 @@ async def _run_erp_sync(chat_id: int, message_id: int, context: ContextTypes.DEF
                 f"🧬 Характеристики: +{result.char_added + result.char_reactivated}, "
                 f"заменено {result.char_renamed}, скрыто {result.char_deactivated}"
             )
+        if result.char_types_linked or result.char_types_unmatched:
+            report_lines.append(
+                f"🧬 Общие характеристики: привязано {result.char_types_linked} позиций, "
+                f"без вида {result.char_types_unmatched}"
+            )
 
         if result.skipped_duplicates > 0:
             report_lines.append(f"\n⚠️ Дубликатов кодов: {result.skipped_duplicates}")

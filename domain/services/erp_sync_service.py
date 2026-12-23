@@ -62,6 +62,33 @@ def _clean_char_values(values) -> List[str]:
     return out
 
 
+def _norm_char_name(name: str) -> str:
+    """Название вида номенклатуры: схлопнутые пробелы, нижний регистр."""
+    return re.sub(r'\s+', ' ', name or '').strip().casefold()
+
+
+def _match_type_guid(type_name: str, guid_by_name: dict, guid_by_norm: dict) -> str:
+    """GUID набора общих характеристик по названию вида номенклатуры.
+
+    Сопоставление строгое — только полное совпадение названия вида:
+      1. точно (без учёта регистра);
+      2. по нормализованному названию (схлопнутые пробелы).
+
+    Подстрочное совпадение НЕ применяется: «Сырье и материалы (10.01)» и
+    «Сырье и материалы (10.01) с ОБЩИМ хар» — разные виды номенклатуры,
+    у второго есть общие характеристики, у первого нет.
+    """
+    if not type_name:
+        return ''
+    key = type_name.strip().casefold()
+    if key in guid_by_name:
+        return guid_by_name[key]
+    norm = _norm_char_name(type_name)
+    if norm in guid_by_norm:
+        return guid_by_norm[norm]
+    return ''
+
+
 def _same_vendor(a: str, b: str, synonyms_map: dict = None) -> bool:
     """Один ли это вендор (с учётом синонимов ИЭК / IEK и т.п.).
 
@@ -553,7 +580,8 @@ class ErpSyncService:
                 result.error_details.append(f"Ошибка эндпоинта общих характеристик: {e}")
 
             general_sets = None
-            name_to_guid = {}
+            guid_by_name = {}
+            guid_by_norm = {}
             if general_raw is not None:
                 general_sets = {}
                 for guid, entry in general_raw.items():
@@ -567,19 +595,42 @@ class ErpSyncService:
                     set_name = (entry.get('name') or '').strip()
                     if not set_name:
                         continue
-                    key = set_name.casefold()
-                    if key in name_to_guid and name_to_guid[key] != set_id:
+                    key = _norm_char_name(set_name)
+                    if key in guid_by_norm and guid_by_norm[key] != set_id:
                         logger.warning(
                             "[ERP] Вид номенклатуры '%s' указан в двух наборах общих "
                             "характеристик (%s и %s) — берём первый",
-                            set_name, name_to_guid[key], set_id,
+                            set_name, guid_by_norm[key], set_id,
                         )
                         continue
-                    name_to_guid[key] = set_id
+                    guid_by_name[set_name.casefold()] = set_id
+                    guid_by_norm[key] = set_id
 
             individual = {}
             charset_assign = {}
             processed_codes = set()
+            unmatched = {}
+            linked = 0
+            vector_index = None
+
+            def vector_type_name(code: str) -> str:
+                """Название вида номенклатуры из индекса векторной БД.
+
+                Индекс тянем один раз и только если название вида в выгрузке
+                1С не подошло — иначе лишний обход всей коллекции.
+                """
+                nonlocal vector_index
+                if vector_index is None:
+                    vector_index = {}
+                    if self.qdrant is not None:
+                        try:
+                            vector_index = self.qdrant.fetch_item_type_index()
+                        except Exception as e:
+                            logger.warning(
+                                "[ERP] Индекс видов номенклатуры (Qdrant) недоступен: %s", e
+                            )
+                return (vector_index.get(code) or {}).get('item_type', '')
+
             for item in items:
                 code = (item.get('code') or '').strip()
                 if not code:
@@ -592,9 +643,20 @@ class ErpSyncService:
                     individual[code] = chars
                     charset_assign[code] = None
                 elif general_sets is not None:
-                    # общие: ссылка на набор по имени вида номенклатуры
-                    item_type = (item.get('item_type') or '').strip().casefold()
-                    charset_assign[code] = name_to_guid.get(item_type)
+                    # общие: GUID набора ищем по названию вида номенклатуры
+                    type_name = (item.get('item_type') or '').strip()
+                    guid = _match_type_guid(type_name, guid_by_name, guid_by_norm)
+                    if not guid:
+                        # вид в выгрузке 1С не указан или назван иначе —
+                        # берём название из индекса векторной БД
+                        type_name = vector_type_name(code) or type_name
+                        guid = _match_type_guid(type_name, guid_by_name, guid_by_norm)
+                    if guid:
+                        charset_assign[code] = guid
+                        linked += 1
+                    else:
+                        # неизвестный вид — старую ссылку не трогаем
+                        unmatched[type_name or '(пусто)'] = unmatched.get(type_name or '(пусто)', 0) + 1
 
             counts = self.repository.sync_erp_characteristics(
                 general_sets=general_sets,
@@ -609,6 +671,17 @@ class ErpSyncService:
             result.char_deactivated += counts.get('deactivated', 0)
             result.char_renamed += counts.get('renamed', 0)
             result.char_deleted += counts.get('deleted', 0)
+            result.char_types_linked = linked
+            result.char_types_unmatched = sum(unmatched.values())
+
+            if unmatched:
+                top = sorted(unmatched.items(), key=lambda x: -x[1])[:10]
+                logger.warning(
+                    "[ERP] GUID набора общих характеристик не найден для %d позиций. "
+                    "Виды номенклатуры: %s",
+                    sum(unmatched.values()),
+                    '; '.join(f'{name!r} — {cnt}' for name, cnt in top),
+                )
 
             if (result.char_added or result.char_reactivated or result.char_deactivated
                     or result.char_renamed or result.char_deleted):

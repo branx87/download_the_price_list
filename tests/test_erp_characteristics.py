@@ -79,6 +79,24 @@ def test_clean_char_values():
     assert _clean_char_values('строка, а не список') == []
 
 
+def test_match_type_guid():
+    """Сопоставление вида номенклатуры с GUID набора общих характеристик."""
+    from domain.services.erp_sync_service import _match_type_guid
+
+    guid_by_name = {'сырье и материалы (10.01) с общим хар': GUID_GENERAL}
+    guid_by_norm = {'сырье и материалы (10.01) с общим хар': GUID_GENERAL}
+
+    # точное совпадение (как в выгрузке 1С)
+    assert _match_type_guid('Сырье и материалы (10.01) с ОБЩИМ хар',
+                            guid_by_name, guid_by_norm) == GUID_GENERAL
+    # «Сырье и материалы (10.01)» — ДРУГОЙ вид, набор ему не принадлежит
+    assert _match_type_guid('Сырье и материалы (10.01)',
+                            guid_by_name, guid_by_norm) == ''
+    # чужой вид — без набора
+    assert _match_type_guid('Прочее', guid_by_name, guid_by_norm) == ''
+    assert _match_type_guid('', guid_by_name, guid_by_norm) == ''
+
+
 def test_sync_characteristics():
     # ignore_cleanup_errors: Windows держит файл БД, пока открыт хотя бы один
     # пул соединений — чистим каталог «мягко»
@@ -251,6 +269,10 @@ def test_sync_characteristics():
         assert result.errors == 0, result.error_details
         assert result.char_general_sets == 1, result.char_general_sets
         assert result.char_individual_items == 1, result.char_individual_items
+        # GUID набора общих характеристик: у CODE_CABLE и CODE_OLD вид совпал,
+        # у CODE_PLAIN вид «Прочее» в наборе нет — остаётся без ссылки
+        assert result.char_types_linked == 2, result.char_types_linked
+        assert result.char_types_unmatched == 1, result.char_types_unmatched
         # 5*10 скрылась (её нет в списке набора), 3*4 вернулась (reactivated=1),
         # индивидуальные 1x2x0.5 и 1x2x1 добавлены заново, а прежние
         # индивидуальные значения CODE_PLAIN скрыты: позиция стала общей
@@ -277,5 +299,6 @@ def test_sync_characteristics():
 
 if __name__ == '__main__':
     test_clean_char_values()
+    test_match_type_guid()
     test_sync_characteristics()
     print('ALL TESTS PASSED')

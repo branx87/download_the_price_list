@@ -580,6 +580,11 @@ async def _job_erp_sync(context) -> None:
                 f"🧬 Характеристики: +{result.char_added + result.char_reactivated}, "
                 f"заменено {result.char_renamed}, скрыто {result.char_deactivated}"
             )
+        if result.char_types_linked or result.char_types_unmatched:
+            lines.append(
+                f"🧬 Общие характеристики: привязано {result.char_types_linked} позиций, "
+                f"без вида {result.char_types_unmatched}"
+            )
         if result.errors:
             lines.append(f"❌ Ошибок: {result.errors}")
 
